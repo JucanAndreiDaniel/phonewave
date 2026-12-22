@@ -272,7 +272,8 @@ impl Gpu {
             let (tone_buffer, tone_memory) = tone_buf.into_unmapped(&device);
 
             Ok(Self {
-                _entry: entry,
+                // A clone: on an error, cleaning up below still needs the library.
+                _entry: entry.clone(),
                 instance: instance.clone(),
                 device,
                 queue: Mutex::new(queue),
