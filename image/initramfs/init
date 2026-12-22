@@ -77,9 +77,10 @@ echo $dev_addr > $g/functions/ecm.usb0/dev_addr
 ln -s $g/functions/ecm.usb0 $g/configs/c.1/ecm.usb0
 ln -s $g/functions/acm.usb0 $g/configs/c.1/acm.usb0
 
-# UFS LUNs attach asynchronously and their sdX names change between boots.
+# UFS LUNs attach asynchronously and their sdX names change between boots. A
+# phone with eMMC has its partitions as mmcblk0pN.
 part() {
-	for b in /sys/class/block/sd*; do
+	for b in /sys/class/block/sd* /sys/class/block/mmcblk*p*; do
 		grep -qx "PARTNAME=$1" $b/uevent 2>/dev/null && { echo /dev/${b##*/}; return 0; }
 	done
 	return 1
@@ -207,7 +208,7 @@ tail_offset() {
 }
 modules() {
 	release=$(uname -r)
-	for b in /sys/class/block/sd*; do
+	for b in /sys/class/block/sd* /sys/class/block/mmcblk*p*; do
 		grep -qx 'PARTNAME=boot\(_[ab]\)\{0,1\}' $b/uevent 2>/dev/null || continue
 		boot=/dev/${b##*/}
 		offset=$(tail_offset $boot) || continue
