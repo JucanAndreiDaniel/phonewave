@@ -4,6 +4,8 @@ number of region headers and clip blocks of 16. Compute work groups of 256
 invocations, which wgpu needs. No sample mask check, and with it no discard,
 for a single sample with a full mask: it turned off hidden surface removal.
 
+Generated-by: LLM
+
 --- a/src/imagination/common/device_info/ge8320.h
 +++ b/src/imagination/common/device_info/ge8320.h
 @@ -0,0 +1,120 @@

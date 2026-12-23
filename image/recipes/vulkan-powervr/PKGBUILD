@@ -5,13 +5,16 @@
 # locks the GPU up. OpenGL comes through Zink of mesa-powervr. Denial takes
 # both when the GPU is there, and the CPU when it is not (start).
 #
+# The patches were written with an LLM. Mesa's PowerVR team declines such
+# contributions (src/imagination/README.md): keep them here, don't send them.
+#
 # The compiler's helper programs run here, not on the phone: they need the
 # workstation's clang, llvm, libclc and spirv-llvm-translator.
 pkgname=vulkan-powervr
 _commit=f09f7bb330eede58cd775bec8a6b5b8d91e43faa
 _firmware=8a58f81883f7be458daa34e418cc4079f995b279
 pkgver=27.0.0_devel.20261222.${_commit:0:8}
-pkgrel=1
+pkgrel=2
 pkgdesc="Vulkan driver and firmware for the PowerVR GE8320"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
@@ -25,13 +28,23 @@ source=("mesa-$_commit.tar.gz::https://gitlab.freedesktop.org/mesa/mesa/-/archiv
         "$_fw/LICENSE.powervr"
         0001-pvr-GE8320.patch
         0002-pco-hoist-flat-loads.patch
+        0003-pvr-region-header-guard.patch
+        0004-pvr-keep-freed-buffers.patch
+        0005-pvr-fix-copies.patch
+        0006-pvr-no-wait-in-submit.patch
+        0007-pvr-keep-freed-memory.patch
         denial.conf
         start)
 sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
             '8483f650788da9fee0e26ef43c2a97248579280a77db56a24aeb3bf815ca3c9b'
             '1c9aa6bd6703a7ce1cdb879542fa1d8aca115a327bd819b193c971de9c53f402'
-            'dadf12bfae4cad79c6f3459baed4c01cd244c721f6d601c59faac892901d9a4b'
-            'ad5dbff70456da6e2dd43efa645c533e3baa90b19ebbc4fa77be43b4edd1536e'
+            '271efe368d47ed869969ad482f4f1f0e973858e949717ea9e935f54f59a4af04'
+            'a23a4d51704563f919bc14f54761bf8317daa79bb86824c57dd01aa0cde7bbb4'
+            '321c14c2515221eb6872d02bf0f910f9fcfbbffd7109487991b1df7079e48168'
+            'b53c92edccb9d217b52707a0fa281e38cb9967d930d9c4e2d928eb6bf62e2c7f'
+            '7ebe6dd6f01383c98add7ddbeb889353135b419c51daee469fb26ce04c39b3c3'
+            '7e37f166a0d0a32293f33ed3c460d22eaf197ee8a714ba744d3829f82baf00f0'
+            'bdf1939dcd45b5da7c47aa6c5901d180f4a8a51d602e86a97b2f550336b5f406'
             '73d66d55f1666613e6b783e67ae18dfab2af73937564bb9bb2345ad0bd0e12a0'
             'e32b6ef906a6952b0e5a3d0b061123aa16c26c7b7cfa1de15812d3b9bea79c3f')
 # Unpacked in prepare: a second run would patch a patched tree.

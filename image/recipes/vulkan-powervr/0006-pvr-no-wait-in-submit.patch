@@ -1,0 +1,291 @@
+Don't wait for the GPU in vkQueueSubmit.
+
+Each submission first waited for all before it, so the CPU and the GPU took
+turns. The syncs are there to chain submissions: keep them. Geometry waits for
+the render that used the same RT data last, which the CPU did before.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_arch_queue.c
++++ b/src/imagination/vulkan/pvr_arch_queue.c
+@@ -49,6 +49,7 @@
+ #include "pvr_macros.h"
+ #include "pvr_physical_device.h"
+ #include "pvr_pipeline.h"
++#include "pvr_rt_dataset.h"
+ 
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
+@@ -251,6 +252,59 @@ static void pvr_update_job_syncs(struct
+    queue->last_job_signal_sync[submitted_job_type] = new_signal_sync;
+ }
+ 
++/**
++ * \brief Makes a sync that signals when all of the others did.
++ *
++ * \param[in] syncs Syncs to wait for, NULL ones are ignored.
++ */
++static VkResult pvr_merge_syncs(struct pvr_device *device,
++                                struct vk_sync *const *syncs,
++                                uint32_t count,
++                                struct vk_sync **const sync_out)
++{
++   struct vk_sync_wait waits[4];
++   struct vk_sync_signal signal;
++   uint32_t wait_count = 0;
++   struct vk_sync *sync;
++   VkResult result;
++
++   assert(count <= ARRAY_SIZE(waits));
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (!syncs[i])
++         continue;
++
++      waits[wait_count++] = (struct vk_sync_wait){
++         .sync = syncs[i],
++         .stage_mask = ~(VkPipelineStageFlags2)0,
++      };
++   }
++
++   result = vk_sync_create(&device->vk,
++                           &device->pdevice->ws->syncobj_type,
++                           0U,
++                           0UL,
++                           &sync);
++   if (result != VK_SUCCESS)
++      return result;
++
++   signal = (struct vk_sync_signal){
++      .sync = sync,
++      .stage_mask = ~(VkPipelineStageFlags2)0,
++   };
++
++   result =
++      device->ws->ops->null_job_submit(device->ws, waits, wait_count, &signal);
++   if (result != VK_SUCCESS) {
++      vk_sync_destroy(&device->vk, sync);
++      return result;
++   }
++
++   *sync_out = sync;
++
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
+                                   struct pvr_queue *queue,
+@@ -268,6 +322,33 @@ pvr_process_graphics_cmd_for_view(struct
+       (view_index + job->ds.base_array_layer));
+    job->view_state.view_index = view_index;
+ 
++   struct pvr_rt_dataset *rt_dataset = job->view_state.rt_datasets[view_index];
++   const uint32_t rt_data_idx = rt_dataset->rt_data_idx;
++
++   /* The render that used this RT data last may still run: the geometry must
++    * not overwrite what it reads.
++    */
++   if (rt_dataset->frag_syncs[rt_data_idx] && !rt_dataset->need_frag) {
++      struct vk_sync *const syncs[] = {
++         queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
++         rt_dataset->frag_syncs[rt_data_idx],
++      };
++      struct vk_sync *merged;
++
++      result = pvr_merge_syncs(device, syncs, ARRAY_SIZE(syncs), &merged);
++      if (result != VK_SUCCESS)
++         return result;
++
++      if (queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM]) {
++         vk_sync_destroy(&device->vk,
++                         queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM]);
++      }
++      queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM] = merged;
++
++      vk_sync_destroy(&device->vk, rt_dataset->frag_syncs[rt_data_idx]);
++      rt_dataset->frag_syncs[rt_data_idx] = NULL;
++   }
++
+    result = vk_sync_create(&device->vk,
+                            &device->pdevice->ws->syncobj_type,
+                            0U,
+@@ -349,9 +430,22 @@ pvr_process_graphics_cmd_for_view(struct
+ 
+    pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
+ 
+-   if (job->run_frag)
++   if (job->run_frag) {
+       pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
+ 
++      if (rt_dataset->frag_syncs[rt_data_idx]) {
++         vk_sync_destroy(&device->vk, rt_dataset->frag_syncs[rt_data_idx]);
++         rt_dataset->frag_syncs[rt_data_idx] = NULL;
++      }
++
++      result = pvr_merge_syncs(device,
++                               &frag_signal_sync,
++                               1,
++                               &rt_dataset->frag_syncs[rt_data_idx]);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    /* FIXME: DoShadowLoadOrStore() */
+ 
+    return VK_SUCCESS;
+@@ -898,6 +992,16 @@ static VkResult pvr_process_cmd_buffer(s
+    return VK_SUCCESS;
+ }
+ 
++/* Waiting for the queue once in a while keeps the fences that no job waited for
++ * from piling up, and limits how far the CPU gets ahead.
++ */
++#define PVR_QUEUE_MAX_BUSY_SUBMITS 32U
++
++/**
++ * \brief Drops the syncs of the submissions before if they are all done.
++ *
++ * If not they stay: what is submitted next waits for them where it has to.
++ */
+ static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
+ {
+    struct vk_sync_wait waits[PVR_JOB_TYPE_MAX * 2];
+@@ -922,15 +1026,25 @@ static VkResult pvr_clear_last_submits_s
+       }
+    }
+ 
+-   result = vk_sync_wait_many(&queue->device->vk,
+-                              wait_count,
+-                              waits,
+-                              VK_SYNC_WAIT_COMPLETE,
+-                              UINT64_MAX);
++   if (!wait_count)
++      return VK_SUCCESS;
++
++   result = vk_sync_wait_many(
++      &queue->device->vk,
++      wait_count,
++      waits,
++      VK_SYNC_WAIT_COMPLETE,
++      queue->busy_submit_count < PVR_QUEUE_MAX_BUSY_SUBMITS ? 0 : UINT64_MAX);
++   if (result == VK_TIMEOUT) {
++      queue->busy_submit_count++;
++      return VK_SUCCESS;
++   }
+ 
+    if (result != VK_SUCCESS)
+       return vk_error(queue, result);
+ 
++   queue->busy_submit_count = 0;
++
+    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+       if (queue->next_job_wait_sync[i]) {
+          vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
+@@ -995,7 +1109,7 @@ static VkResult pvr_process_queue_waits(
+    struct pvr_device *device = queue->device;
+    VkResult result;
+ 
+-   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
++   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count + 1);
+    if (!stage_waits)
+       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+@@ -1019,16 +1133,25 @@ static VkResult pvr_process_queue_waits(
+       if (!stage_wait_count)
+          continue;
+ 
++      /* A barrier of a submission before. */
++      if (queue->next_job_wait_sync[i]) {
++         stage_waits[stage_wait_count++] = (struct vk_sync_wait){
++            .sync = queue->next_job_wait_sync[i],
++            .stage_mask = ~(VkPipelineStageFlags2)0,
++         };
++      }
++
++      struct vk_sync *sync;
+       result = vk_sync_create(&device->vk,
+                               &device->pdevice->ws->syncobj_type,
+                               0U,
+                               0UL,
+-                              &queue->next_job_wait_sync[i]);
++                              &sync);
+       if (result != VK_SUCCESS)
+          goto err_free_waits;
+ 
+       next_job_wait_signal_sync = (struct vk_sync_signal){
+-         .sync = queue->next_job_wait_sync[i],
++         .sync = sync,
+          .stage_mask = ~(VkPipelineStageFlags2)0,
+          .signal_value = 0,
+       };
+@@ -1037,8 +1160,14 @@ static VkResult pvr_process_queue_waits(
+                                                 stage_waits,
+                                                 stage_wait_count,
+                                                 &next_job_wait_signal_sync);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         vk_sync_destroy(&device->vk, sync);
+          goto err_free_waits;
++      }
++
++      if (queue->next_job_wait_sync[i])
++         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[i]);
++      queue->next_job_wait_sync[i] = sync;
+    }
+ 
+    STACK_ARRAY_FINISH(stage_waits);
+--- a/src/imagination/vulkan/pvr_queue.h
++++ b/src/imagination/vulkan/pvr_queue.h
+@@ -38,6 +38,9 @@ struct pvr_queue {
+ 
+    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
+    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
++
++   /* Submissions since the queue was last seen idle. */
++   uint32_t busy_submit_count;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -8,6 +8,7 @@
+ 
+ #include "pvr_device.h"
+ #include "pvr_free_list.h"
++#include "vk_sync.h"
+ 
+ static void pvr_rt_rgn_headers_data_fini(struct pvr_rt_dataset *rt_dataset)
+ {
+@@ -64,6 +65,11 @@ static void pvr_rt_dataset_release(struc
+ {
+    struct pvr_device *device = rt_dataset->device;
+ 
++   for (uint32_t i = 0; i < ARRAY_SIZE(rt_dataset->frag_syncs); i++) {
++      if (rt_dataset->frag_syncs[i])
++         vk_sync_destroy(&device->vk, rt_dataset->frag_syncs[i]);
++   }
++
+    device->ws->ops->render_target_dataset_destroy(rt_dataset->ws_rt_dataset);
+ 
+    pvr_rt_datas_fini(rt_dataset);
+--- a/src/imagination/vulkan/pvr_rt_dataset.h
++++ b/src/imagination/vulkan/pvr_rt_dataset.h
+@@ -22,6 +22,7 @@ struct pvr_device;
+ struct pvr_free_list;
+ struct pvr_rt_dataset_cache;
+ struct pvr_winsys_rt_dataset;
++struct vk_sync;
+ 
+ struct pvr_rt_dataset {
+    /* In the cache of the device, while not in use. */
+@@ -59,6 +60,9 @@ struct pvr_rt_dataset {
+ 
+    uint8_t rt_data_idx;
+ 
++   /* Signalled when the last render from each of the RT datas is done. */
++   struct vk_sync *frag_syncs[ROGUE_NUM_RTDATAS];
++
+    struct {
+       pvr_dev_addr_t mta_dev_addr;
+       pvr_dev_addr_t mlist_dev_addr;

@@ -1,0 +1,26 @@
+Map a page behind the region headers.
+
+The parameter fetch of a GE8320 reads past the last region header. The buffer
+ends on a page boundary for a 720x1600 render, so the render faults unless
+something else happens to be mapped there. Seen in the firmware trace: BIF0
+page fault of the parameter fetch at the exact end of the buffer.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_arch_job_render.c
++++ b/src/imagination/vulkan/pvr_arch_job_render.c
+@@ -490,9 +490,13 @@ pvr_rt_rgn_headers_data_init(struct pvr_
+                                          &rt_dataset->rgn_headers_stride,
+                                          &rgn_headers_size);
+ 
++   /* The parameter fetch reads ahead, past the last region header: without
++    * the extra page it faults if nothing else is mapped there.
++    */
+    result = pvr_bo_alloc(device,
+                          device->heaps.rgn_hdr_heap,
+-                         rgn_headers_size * num_rt_datas,
++                         rgn_headers_size * num_rt_datas +
++                            device->ws->page_size,
+                          ROGUE_CR_TE_PSGREGION_ADDR_BASE_ALIGNMENT,
+                          PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                          &rt_dataset->rgn_headers_bo);

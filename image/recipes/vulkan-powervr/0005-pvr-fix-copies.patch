@@ -1,0 +1,188 @@
+Fix copies that lock the GPU up or lose data.
+
+- Clip blits write an ISP control stream, whose layout in the first version of
+  the simple internal parameter format is not known. The ISP of a GE8320 locks
+  up on it: each copy to an odd stride did, so each vkCmdCopyBuffer of 12
+  bytes. Use a pass for each rectangle instead.
+- Submit all passes of a blit to the kernel, not only the first.
+- Take the alignment of the destination from its offset, not the source's.
+- Copy bytes if an address is not a multiple of four.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_arch_job_transfer.c
++++ b/src/imagination/vulkan/pvr_arch_job_transfer.c
+@@ -73,6 +73,16 @@ enum pvr_paired_tiles {
+    PVR_PAIRED_TILES_Y
+ };
+ 
++/* Clip blits write an ISP control stream. How it looks in the first version of
++ * the simple internal parameter format is not known: the ISP locks up on the
++ * one written for the others.
++ */
++static inline bool pvr_has_clip_blit(const struct pvr_device_info *dev_info)
++{
++   return !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ||
++          PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2);
++}
++
+ struct pvr_transfer_wa_source {
+    uint32_t src_offset;
+    uint32_t mapping_count;
+@@ -1919,6 +1929,14 @@ pvr_dma_texture_floats(const struct pvr_
+          float offset = 0.0f;
+          float tmp;
+ 
++         /* Each half of a surface with doubled stride samples every second row
++          * of the source. Sample in the middle of the row, not at its end.
++          */
++         if (state->custom_mapping.pass_count > 0U &&
++             state->custom_mapping.double_stride &&
++             src_rect.extent.height == 2U * dst_rect.extent.height)
++            offset = -0.5f * (float)dst_rect.extent.height;
++
+          dst_x = mapping->flip_x ? -(int32_t)dst_rect.extent.width
+                                  : dst_rect.extent.width;
+          dst_y = mapping->flip_y ? -(int32_t)dst_rect.extent.height
+@@ -5043,8 +5061,13 @@ pvr_map_clip_rects(struct pvr_transfer_c
+             VkRect2D *clip_rects = pass->clip_rects;
+             bool merged = false;
+ 
+-            /* Try merge adjacent clip rects. */
+-            for (uint32_t k = 0U; k < pass->clip_rects_count; k++) {
++            /* Try merge adjacent clip rects. A pass with one clip rect can only
++             * have one mapping.
++             */
++            for (uint32_t k = 0U;
++                 custom_mapping->max_clip_rects > 1U &&
++                 k < pass->clip_rects_count;
++                 k++) {
+                if (clip_rects[k].offset.y == mappings[j].dst_rect.offset.y &&
+                    clip_rects[k].extent.height ==
+                       mappings[j].dst_rect.extent.height &&
+@@ -5671,7 +5694,10 @@ static VkResult pvr_3d_copy_blit(struct
+    }
+ 
+    if (pass_idx == 0U) {
+-      pvr_get_custom_mapping(dev_info, active_cmd, 3U, &state->custom_mapping);
++      pvr_get_custom_mapping(dev_info,
++                             active_cmd,
++                             pvr_has_clip_blit(dev_info) ? 3U : 1U,
++                             &state->custom_mapping);
+ 
+       if (state->custom_mapping.texel_extend_src > 1U)
+          state->custom_mapping.texel_extend_dst = 1U;
+@@ -5689,8 +5715,9 @@ static VkResult pvr_3d_copy_blit(struct
+ 
+       pvr_modify_command(&state->custom_mapping, pass_idx, active_cmd);
+ 
+-      if (state->custom_mapping.double_stride ||
+-          pass->sources[0].mapping_count > 1U || pass->source_count > 1U) {
++      if (pvr_has_clip_blit(dev_info) &&
++          (state->custom_mapping.double_stride ||
++           pass->sources[0].mapping_count > 1U || pass->source_count > 1U)) {
+          result =
+             pvr_3d_clip_blit(ctx, active_cmd, prep_data, pass_idx, finished_out);
+       } else {
+--- a/src/imagination/vulkan/rogue/pvr_blit.c
++++ b/src/imagination/vulkan/rogue/pvr_blit.c
+@@ -1453,7 +1453,7 @@ static VkResult pvr_cmd_copy_buffer_regi
+       const VkDeviceSize remaining_size = size - offset;
+       struct pvr_transfer_cmd *transfer_cmd;
+       uint32_t src_align = (src_addr.addr + offset + src_offset) & 0xF;
+-      uint32_t dst_align = (dst_addr.addr + offset + src_offset) & 0xF;
++      uint32_t dst_align = (dst_addr.addr + offset + dst_offset) & 0xF;
+       uint32_t texel_width;
+       VkDeviceSize texels;
+       VkFormat vk_format;
+@@ -1469,7 +1469,8 @@ static VkResult pvr_cmd_copy_buffer_regi
+          /* Only if address is 128bpp aligned */
+          vk_format = VK_FORMAT_R32G32B32A32_UINT;
+          texel_width = 16U;
+-      } else if (remaining_size >= 4U) {
++      } else if (remaining_size >= 4U && (src_align % 4U) == 0 &&
++                 (dst_align % 4U) == 0) {
+          vk_format = VK_FORMAT_R32_UINT;
+          texel_width = 4U;
+       } else {
+--- a/src/imagination/vulkan/winsys/powervr/pvr_drm_job_transfer.c
++++ b/src/imagination/vulkan/winsys/powervr/pvr_drm_job_transfer.c
+@@ -132,43 +132,64 @@ VkResult pvr_drm_winsys_transfer_submit(
+    const struct pvr_drm_winsys_transfer_ctx *drm_ctx =
+       to_pvr_drm_winsys_transfer_ctx(ctx);
+ 
+-   struct drm_pvr_sync_op sync_ops[2];
+-
+-   struct drm_pvr_job job_args = {
+-      .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
+-      .cmd_stream = (__u64)&submit_info->cmds[0].fw_stream[0],
+-      .cmd_stream_len = submit_info->cmds[0].fw_stream_len,
+-      .flags = pvr_winsys_transfer_flags_to_drm(&submit_info->cmds[0].flags),
+-      .context_handle = drm_ctx->handle,
+-      .sync_ops = DRM_PVR_OBJ_ARRAY(0, sync_ops),
+-   };
++   struct drm_pvr_job jobs_args[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
++   struct drm_pvr_sync_op wait_op, signal_op, both_ops[2];
+ 
+    struct drm_pvr_ioctl_submit_jobs_args args = {
+-      .jobs = DRM_PVR_OBJ_ARRAY(1, &job_args),
++      .jobs = DRM_PVR_OBJ_ARRAY(submit_info->cmd_count, jobs_args),
+    };
+ 
+-   assert(submit_info->cmd_count == 1);
++   assert(submit_info->cmd_count > 0 &&
++          submit_info->cmd_count <= ARRAY_SIZE(jobs_args));
++
++   /* The passes of a blit. The jobs of a context run in the order they are
++    * submitted in: the first waits, and the last signals.
++    */
++   for (uint32_t i = 0; i < submit_info->cmd_count; i++) {
++      const struct pvr_winsys_transfer_cmd *cmd = &submit_info->cmds[i];
++
++      jobs_args[i] = (struct drm_pvr_job){
++         .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
++         .cmd_stream = (__u64)&cmd->fw_stream[0],
++         .cmd_stream_len = cmd->fw_stream_len,
++         .flags = pvr_winsys_transfer_flags_to_drm(&cmd->flags),
++         .context_handle = drm_ctx->handle,
++         .sync_ops = DRM_PVR_OBJ_ARRAY(0, &wait_op),
++      };
++   }
+ 
+    if (submit_info->wait) {
+       struct vk_sync *sync = submit_info->wait;
+ 
+       assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
+-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
++      wait_op = (struct drm_pvr_sync_op){
+          .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
+          .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+          .value = 0,
+       };
++      jobs_args[0].sync_ops.count = 1;
+    }
+ 
+    if (signal_sync) {
++      struct drm_pvr_job *last = &jobs_args[submit_info->cmd_count - 1];
++
+       assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
+-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
++      signal_op = (struct drm_pvr_sync_op){
+          .handle = vk_sync_as_drm_syncobj(signal_sync)->syncobj,
+          .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+          .value = 0,
+       };
++
++      if (last->sync_ops.count) {
++         both_ops[0] = wait_op;
++         both_ops[1] = signal_op;
++         last->sync_ops = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(2, both_ops);
++      } else {
++         last->sync_ops =
++            (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(1, &signal_op);
++      }
+    }
+ 
+    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */

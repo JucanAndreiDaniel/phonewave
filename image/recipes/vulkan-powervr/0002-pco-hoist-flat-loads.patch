@@ -5,6 +5,8 @@ each fragment. A load costs a fragment about 3 ns per vec4 on a GE8320; a
 flat input costs next to nothing. Full-screen layers of Denial's shape shader:
 rectangle 27.8 -> 15.9 ms, gradient 51.9 -> 31.4 ms, identical pictures.
 
+Generated-by: LLM
+
 --- a/src/imagination/pco/meson.build
 +++ b/src/imagination/pco/meson.build
 @@ -18,6 +18,7 @@

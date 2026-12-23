@@ -1,0 +1,348 @@
+Map device memory once, and keep freed memory for allocations to come.
+
+wgpu creates images and buffers for each frame. Zeroing an image of the size of
+the screen took 7 to 16 ms, and each buffer had its own mapping, 0.3 ms to
+remove. Keeps up to 24 MiB, for at most two seconds of use. A frame of Denial's
+Settings while scrolling, with the patch before: 27 -> 7 ms.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -1192,7 +1192,7 @@ static void pvr_setup_pbe_state(
+     * level?
+     */
+    surface_params.addr = PVR_DEV_ADDR_OFFSET(
+-      image->vma->dev_addr,
++      image->dev_addr,
+       plane->layer_size * view_index +
+          plane->mip_levels[iview->vk.base_mip_level].offset);
+ 
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -880,6 +880,7 @@ VkResult PVR_PER_ARCH(create_device)(str
+       goto err_vk_device_finish;
+ 
+    pvr_bo_cache_init(&device->bo_cache);
++   pvr_device_memory_cache_init(&device->memory_cache);
+    pvr_rt_dataset_cache_init(&device->rt_dataset_cache);
+ 
+    pvr_bo_suballocator_init(&device->suballoc_general,
+@@ -1054,6 +1055,7 @@ err_dec_device_count:
+    pvr_bo_suballocator_fini(&device->suballoc_pds);
+    pvr_bo_suballocator_fini(&device->suballoc_general);
+    pvr_bo_cache_fini(device);
++   pvr_device_memory_cache_fini(device);
+ 
+    pvr_bo_store_destroy(device);
+ 
+@@ -1116,6 +1118,7 @@ void PVR_PER_ARCH(destroy_device)(struct
+    pvr_bo_suballocator_fini(&device->suballoc_pds);
+    pvr_bo_suballocator_fini(&device->suballoc_general);
+    pvr_bo_cache_fini(device);
++   pvr_device_memory_cache_fini(device);
+    pvr_bo_store_destroy(device);
+    pvr_winsys_destroy(device->ws);
+    p_atomic_dec(&device->instance->active_device_count);
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -61,6 +61,7 @@
+ #include "pvr_wsi.h"
+ #include "util/log.h"
+ #include "util/macros.h"
++#include "util/os_time.h"
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+ #include "util/u_math.h"
+@@ -186,6 +187,132 @@ void pvr_rstate_entry_remove(struct pvr_
+    simple_mtx_unlock(&device->rs_mtx);
+ }
+ 
++/* Enough for a few images of the size of a phone's screen. */
++#define PVR_DEVICE_MEMORY_CACHE_MAX_SIZE (24U * 1024U * 1024U)
++#define PVR_DEVICE_MEMORY_CACHE_MAX_AGE_US (2U * 1000U * 1000U)
++
++struct pvr_device_memory_cache_entry {
++   struct list_head link;
++   struct pvr_winsys_bo *bo;
++   struct pvr_winsys_vma *vma;
++   int64_t time;
++};
++
++static void pvr_device_memory_release(struct pvr_device *device,
++                                      struct pvr_winsys_bo *bo,
++                                      struct pvr_winsys_vma *vma)
++{
++   if (vma) {
++      device->ws->ops->vma_unmap(vma);
++      device->ws->ops->heap_free(vma);
++   }
++
++   device->ws->ops->buffer_destroy(bo);
++}
++
++/** Releases old entries, and the oldest while the cache is too large. */
++static void pvr_device_memory_cache_trim(struct pvr_device *device,
++                                         uint64_t max_size,
++                                         int64_t oldest_time)
++{
++   struct pvr_device_memory_cache *cache = &device->memory_cache;
++
++   simple_mtx_assert_locked(&cache->mtx);
++
++   list_for_each_entry_safe (struct pvr_device_memory_cache_entry,
++                             entry,
++                             &cache->entries,
++                             link) {
++      if (cache->size <= max_size && entry->time >= oldest_time)
++         break;
++
++      list_del(&entry->link);
++      cache->size -= entry->bo->size;
++      pvr_device_memory_release(device, entry->bo, entry->vma);
++      vk_free(&device->vk.alloc, entry);
++   }
++}
++
++void pvr_device_memory_cache_init(struct pvr_device_memory_cache *cache)
++{
++   simple_mtx_init(&cache->mtx, mtx_plain);
++   list_inithead(&cache->entries);
++   cache->size = 0;
++}
++
++void pvr_device_memory_cache_fini(struct pvr_device *device)
++{
++   simple_mtx_lock(&device->memory_cache.mtx);
++   pvr_device_memory_cache_trim(device, 0, INT64_MAX);
++   simple_mtx_unlock(&device->memory_cache.mtx);
++
++   simple_mtx_destroy(&device->memory_cache.mtx);
++}
++
++static bool pvr_device_memory_cache_get(struct pvr_device *device,
++                                        uint64_t size,
++                                        struct pvr_device_memory *mem)
++{
++   struct pvr_device_memory_cache *cache = &device->memory_cache;
++   bool found = false;
++
++   simple_mtx_lock(&cache->mtx);
++   list_for_each_entry_rev (struct pvr_device_memory_cache_entry,
++                            entry,
++                            &cache->entries,
++                            link) {
++      /* Don't waste more than an eighth. */
++      if (entry->bo->size < size || entry->bo->size > size + size / 8)
++         continue;
++
++      mem->bo = entry->bo;
++      mem->vma = entry->vma;
++
++      list_del(&entry->link);
++      cache->size -= entry->bo->size;
++      vk_free(&device->vk.alloc, entry);
++
++      found = true;
++      break;
++   }
++   simple_mtx_unlock(&cache->mtx);
++
++   return found;
++}
++
++static bool pvr_device_memory_cache_put(struct pvr_device *device,
++                                        struct pvr_device_memory *mem)
++{
++   struct pvr_device_memory_cache *cache = &device->memory_cache;
++   struct pvr_device_memory_cache_entry *entry;
++
++   if (mem->is_shared || mem->bo->is_imported ||
++       mem->bo->size > PVR_DEVICE_MEMORY_CACHE_MAX_SIZE)
++      return false;
++
++   entry = vk_alloc(&device->vk.alloc,
++                    sizeof(*entry),
++                    8,
++                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!entry)
++      return false;
++
++   entry->bo = mem->bo;
++   entry->vma = mem->vma;
++   entry->time = os_time_get();
++
++   simple_mtx_lock(&cache->mtx);
++   list_addtail(&entry->link, &cache->entries);
++   cache->size += entry->bo->size;
++   pvr_device_memory_cache_trim(device,
++                                PVR_DEVICE_MEMORY_CACHE_MAX_SIZE,
++                                entry->time -
++                                   PVR_DEVICE_MEMORY_CACHE_MAX_AGE_US);
++   simple_mtx_unlock(&cache->mtx);
++
++   return true;
++}
++
+ VkResult pvr_AllocateMemory(VkDevice _device,
+                             const VkMemoryAllocateInfo *pAllocateInfo,
+                             const VkAllocationCallbacks *pAllocator,
+@@ -218,16 +345,22 @@ VkResult pvr_AllocateMemory(VkDevice _de
+    if (!mem)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   mem->bo = NULL;
++   mem->vma = NULL;
++   mem->is_shared = false;
++
+    vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
+       switch ((unsigned)sType) {
+       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
+          if (device->ws->display_fd >= 0)
+             type = PVR_WINSYS_BO_TYPE_DISPLAY;
++         mem->is_shared = true;
+          break;
+       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
+          fd_info = ext;
+          break;
+       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
++         mem->is_shared = true;
+          break;
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+          /* We don't have particular optimizations associated with memory
+@@ -283,7 +416,9 @@ VkResult pvr_AllocateMemory(VkDevice _de
+        * If the import fails, we leave the file descriptor open.
+        */
+       close(fd_info->fd);
+-   } else {
++      mem->is_shared = true;
++   } else if (mem->is_shared ||
++              !pvr_device_memory_cache_get(device, aligned_alloc_size, mem)) {
+       /* Align physical allocations to the page size of the heap that will be
+        * used when binding device memory (see pvr_bind_memory()) to ensure the
+        * entire allocation can be mapped.
+@@ -344,6 +479,8 @@ VkResult pvr_GetMemoryFdKHR(VkDevice _de
+       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+ 
++   mem->is_shared = true;
++
+    return device->ws->ops->buffer_get_fd(mem->bo, pFd);
+ }
+ 
+@@ -398,7 +535,8 @@ void pvr_FreeMemory(VkDevice _device,
+    if (mem->bo->map)
+       device->ws->ops->buffer_unmap(mem->bo, false);
+ 
+-   device->ws->ops->buffer_destroy(mem->bo);
++   if (!pvr_device_memory_cache_put(device, mem))
++      pvr_device_memory_release(device, mem->bo, mem->vma);
+ 
+    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+ }
+@@ -537,6 +675,33 @@ VkResult pvr_bind_memory(struct pvr_devi
+    assert(offset % alignment == 0);
+    assert(offset < mem->bo->size);
+ 
++   simple_mtx_lock(&device->memory_cache.mtx);
++   if (!mem->vma) {
++      result = device->ws->ops->heap_alloc(device->heaps.general_heap,
++                                           mem->bo->size,
++                                           device->heaps.general_heap->page_size,
++                                           &vma);
++      if (result == VK_SUCCESS) {
++         result = device->ws->ops->vma_map(vma, mem->bo, 0, mem->bo->size, NULL);
++         if (result == VK_SUCCESS)
++            mem->vma = vma;
++         else
++            device->ws->ops->heap_free(vma);
++      }
++   }
++   simple_mtx_unlock(&device->memory_cache.mtx);
++
++   if (mem->vma) {
++      dev_addr = PVR_DEV_ADDR_OFFSET(mem->vma->dev_addr, offset);
++      if (!(dev_addr.addr & (alignment - 1))) {
++         *dev_addr_out = dev_addr;
++         *vma_out = NULL;
++
++         return VK_SUCCESS;
++      }
++   }
++
++   /* The alignment is larger than that of the mapping. */
+    result = device->ws->ops->heap_alloc(device->heaps.general_heap,
+                                         virt_size,
+                                         alignment,
+@@ -587,7 +752,8 @@ VkResult pvr_BindBufferMemory2(VkDevice
+       if (result != VK_SUCCESS) {
+          while (i--) {
+             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
+-            pvr_unbind_memory(device, buffer->vma);
++            if (buffer->vma)
++               pvr_unbind_memory(device, buffer->vma);
+          }
+ 
+          return result;
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -62,6 +62,14 @@ struct pvr_rt_dataset_cache {
+    uint32_t count;
+ };
+ 
++/** Freed device memory, kept mapped on the GPU for allocations to come. */
++struct pvr_device_memory_cache {
++   simple_mtx_t mtx;
++   /* Oldest first. */
++   struct list_head entries;
++   uint64_t size;
++};
++
+ struct pvr_device {
+    struct vk_device vk;
+    struct pvr_instance *instance;
+@@ -145,6 +153,7 @@ struct pvr_device {
+ 
+    struct pvr_bo_store *bo_store;
+    struct pvr_bo_cache bo_cache;
++   struct pvr_device_memory_cache memory_cache;
+    struct pvr_rt_dataset_cache rt_dataset_cache;
+ 
+    struct pvr_bo *robustness_buffer;
+@@ -191,6 +200,14 @@ struct pvr_device {
+ struct pvr_device_memory {
+    struct vk_device_memory vk;
+    struct pvr_winsys_bo *bo;
++
++   /* All of the memory: what is bound to it shares the mapping. Created when
++    * something is bound for the first time.
++    */
++   struct pvr_winsys_vma *vma;
++
++   /* Memory others may have access to can't be used again. */
++   bool is_shared;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
+@@ -214,6 +231,9 @@ static inline void pvr_device_free_tile_
+       pvr_bo_free(device, device->tile_buffer_state.buffers[i]);
+ }
+ 
++void pvr_device_memory_cache_init(struct pvr_device_memory_cache *cache);
++void pvr_device_memory_cache_fini(struct pvr_device *device);
++
+ VkResult pvr_bind_memory(struct pvr_device *device,
+                          struct pvr_device_memory *mem,
+                          VkDeviceSize offset,
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -400,7 +400,8 @@ VkResult pvr_BindImageMemory2(VkDevice _
+          while (i--) {
+             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+ 
+-            pvr_unbind_memory(device, image->vma);
++            if (image->vma)
++               pvr_unbind_memory(device, image->vma);
+          }
+ 
+          return result;
