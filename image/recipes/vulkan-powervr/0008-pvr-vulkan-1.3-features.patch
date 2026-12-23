@@ -1,0 +1,261 @@
+Support Vulkan 1.3.
+
+What was missing: buffer device addresses, which the compiler supports already,
+robust image access (the TPU checks all coordinates but the layer), control
+over the pipeline cache and a limit. dEQP-VK.api.info.vulkan1p*: 24 of 24.
+
+Generated-by: LLM
+
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -239,6 +239,7 @@ typedef struct _pco_common_data {
+    } uses;
+ 
+    bool robust_buffer_access;
++   bool robust_image_access;
+    bool null_descriptor;
+    bool image_2d_view_of_3d;
+    bool image_sliced_view_of_3d;
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1837,6 +1837,7 @@ bool pco_nir_lower_sample_mask_out(nir_s
+                                    const pco_fs_data *fs);
+ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
+ bool pco_nir_lower_subgroups(nir_shader *shader);
++bool pco_nir_lower_robust_txf(nir_shader *shader);
+ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+ bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
+ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -898,6 +898,21 @@ static bool robustness_filter(const nir_
+    return false;
+ }
+ 
++static bool image_robustness_filter(const nir_intrinsic_instr *intr,
++                                    UNUSED const void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++      return true;
++
++   default:
++      return false;
++   }
++}
++
+ /**
+  * \brief Returns if shared memory should be spilled according to the threshold.
+  *
+@@ -1063,6 +1078,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
+       pco_nir_lower_clip_cull_vars(nir);
+ 
++   if (data->common.robust_image_access)
++      NIR_PASS(_, nir, nir_lower_robust_access, image_robustness_filter, NULL);
++
+    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
+    NIR_PASS(_, nir, pco_nir_lower_atomics, data);
+    NIR_PASS(_,
+@@ -1072,6 +1090,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+                .lower_txd_cube_map = true,
+                .lower_tg4_offsets = true,
+             });
++   if (data->common.robust_image_access)
++      NIR_PASS(_, nir, pco_nir_lower_robust_txf);
++
+    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -781,6 +781,49 @@ static bool lower_tex(nir_builder *b, ni
+    return true;
+ }
+ 
++static bool lower_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *cb)
++{
++   if (!tex->is_array ||
++       (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms))
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++
++   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
++   nir_def *size = nir_get_texture_size(b, tex);
++   nir_def *in_bounds =
++      nir_ult(b,
++              nir_channel(b, coord, tex->coord_components - 1),
++              nir_channel(b, size, size->num_components - 1));
++
++   b->cursor = nir_after_instr(&tex->instr);
++
++   nir_def *texel =
++      nir_bcsel(b,
++                in_bounds,
++                &tex->def,
++                nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
++   nir_def_rewrite_uses_after(&tex->def, texel);
++
++   return true;
++}
++
++/**
++ * \brief Makes fetches from layers that an image doesn't have return zero.
++ *
++ * The TPU takes the last layer for them. It does check the other coordinates.
++ *
++ * \param[in,out] shader NIR shader.
++ * \return True if the pass made progress.
++ */
++bool pco_nir_lower_robust_txf(nir_shader *shader)
++{
++   return nir_shader_tex_pass(shader,
++                              lower_robust_txf,
++                              nir_metadata_control_flow,
++                              NULL);
++}
++
+ /**
+  * \brief Texture lowering pass.
+  *
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -1056,8 +1056,14 @@ VkResult PVR_PER_ARCH(CreateComputePipel
+    VkResult result = VK_SUCCESS;
+ 
+    for (uint32_t i = 0; i < createInfoCount; i++) {
+-      const VkResult local_result =
+-         pvr_compute_pipeline_create(device,
++      const VkPipelineCreateFlags2KHR flags =
++         vk_compute_pipeline_create_flags(&pCreateInfos[i]);
++      VkResult local_result = VK_PIPELINE_COMPILE_REQUIRED;
++
++      /* Pipelines are always compiled. */
++      if (!(flags &
++            VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR))
++         local_result = pvr_compute_pipeline_create(device,
+                                      cache,
+                                      &pCreateInfos[i],
+                                      pAllocator,
+@@ -1065,6 +1071,11 @@ VkResult PVR_PER_ARCH(CreateComputePipel
+       if (local_result != VK_SUCCESS) {
+          result = local_result;
+          pPipelines[i] = VK_NULL_HANDLE;
++
++         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
++            for (i++; i < createInfoCount; i++)
++               pPipelines[i] = VK_NULL_HANDLE;
++         }
+       }
+    }
+ 
+@@ -2640,6 +2651,9 @@ static void pvr_early_init_shader_data(p
+    data->common.robust_buffer_access =
+       device->vk.enabled_features.robustBufferAccess;
+ 
++   data->common.robust_image_access =
++      device->vk.enabled_features.robustImageAccess;
++
+    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+ 
+    data->common.image_2d_view_of_3d =
+@@ -3519,8 +3533,14 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipe
+    VkResult result = VK_SUCCESS;
+ 
+    for (uint32_t i = 0; i < createInfoCount; i++) {
+-      const VkResult local_result =
+-         pvr_graphics_pipeline_create(device,
++      const VkPipelineCreateFlags2KHR flags =
++         vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
++      VkResult local_result = VK_PIPELINE_COMPILE_REQUIRED;
++
++      /* Pipelines are always compiled. */
++      if (!(flags &
++            VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR))
++         local_result = pvr_graphics_pipeline_create(device,
+                                       cache,
+                                       &pCreateInfos[i],
+                                       pAllocator,
+@@ -3528,6 +3548,11 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipe
+       if (local_result != VK_SUCCESS) {
+          result = local_result;
+          pPipelines[i] = VK_NULL_HANDLE;
++
++         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
++            for (i++; i < createInfoCount; i++)
++               pPipelines[i] = VK_NULL_HANDLE;
++         }
+       }
+    }
+ 
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -125,7 +125,7 @@ static void pvr_physical_device_get_supp
+ {
+    *extensions = (struct vk_device_extension_table){
+       .KHR_bind_memory2 = true,
+-      .KHR_buffer_device_address = false,
++      .KHR_buffer_device_address = true,
+       .KHR_copy_commands2 = true,
+       .KHR_create_renderpass2 = true,
+       .KHR_dedicated_allocation = true,
+@@ -212,6 +212,7 @@ static void pvr_physical_device_get_supp
+       .EXT_host_query_reset = true,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_drm_format_modifier = true,
++      .EXT_image_robustness = true,
+       .EXT_image_sliced_view_of_3d = true,
+       .EXT_index_type_uint8 = true,
+       .EXT_inline_uniform_block = true,
+@@ -220,6 +221,8 @@ static void pvr_physical_device_get_supp
+       .EXT_map_memory_placed = true,
+       .EXT_non_seamless_cube_map = true,
+       .EXT_physical_device_drm = true,
++      .EXT_pipeline_creation_cache_control = true,
++      .EXT_pipeline_creation_feedback = true,
+       .EXT_primitive_topology_list_restart = true,
+       .EXT_private_data = true,
+       .EXT_provoking_vertex = true,
+@@ -489,6 +492,12 @@ static void pvr_physical_device_get_supp
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,
+ 
++      /* Vulkan 1.3 / VK_EXT_image_robustness */
++      .robustImageAccess = true,
++
++      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
++      .pipelineCreationCacheControl = true,
++
+       /* Vulkan 1.3 / VK_EXT_private_data */
+       .privateData = true,
+ 
+@@ -509,7 +518,7 @@ static void pvr_physical_device_get_supp
+       .transformFeedback = true,
+ 
+       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
+-      .bufferDeviceAddress = false,
++      .bufferDeviceAddress = true,
+       .bufferDeviceAddressCaptureReplay = false,
+       .bufferDeviceAddressMultiDevice = false,
+ 
+@@ -606,7 +615,7 @@ static uint32_t get_api_version(void)
+    if (version_override)
+       return version_override;
+ 
+-   return VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION);
++   return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
+ }
+ 
+ static unsigned
+@@ -903,6 +912,7 @@ static bool pvr_physical_device_get_prop
+       .maxPerStageDescriptorInlineUniformBlocks = 4U,
+       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4U,
+       .maxDescriptorSetInlineUniformBlocks = 4U,
++      .maxInlineUniformTotalSize = 1024U,
+       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4U,
+ 
+       /* VK_EXT_map_memory_placed */

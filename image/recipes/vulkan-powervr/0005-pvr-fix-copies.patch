@@ -7,29 +7,50 @@ Fix copies that lock the GPU up or lose data.
 - Submit all passes of a blit to the kernel, not only the first.
 - Take the alignment of the destination from its offset, not the source's.
 - Copy bytes if an address is not a multiple of four.
+- Leave copies to one aspect of a depth stencil image out: they need a clip
+  blit, and locked the GPU up. Not supported yet.
+- Use the address of the image for attachments, not that of its first page.
+
 
 Generated-by: LLM
 
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -49,6 +49,7 @@
+ #include "pvr_hw_pass.h"
+ #include "pvr_image.h"
+ #include "pvr_job_common.h"
++#include "pvr_job_transfer.h"
+ #include "pvr_job_render.h"
+ #include "pvr_iface.h"
+ #include "pvr_limits.h"
+@@ -1192,7 +1193,7 @@ static void pvr_setup_pbe_state(
+     * level?
+     */
+    surface_params.addr = PVR_DEV_ADDR_OFFSET(
+-      image->vma->dev_addr,
++      image->dev_addr,
+       plane->layer_size * view_index +
+          plane->mip_levels[iview->vk.base_mip_level].offset);
+ 
+@@ -5413,6 +5414,14 @@ VkResult
+ pvr_arch_cmd_buffer_add_transfer_cmd(struct pvr_cmd_buffer *cmd_buffer,
+                                      struct pvr_transfer_cmd *transfer_cmd)
+ {
++   if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) &&
++       !pvr_has_ds_merge(&cmd_buffer->device->pdevice->dev_info)) {
++      /* Trying locks the GPU up, and takes the work of others with it. */
++      pvr_finishme("Copies to one aspect of a depth stencil image");
++      vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
++      return VK_SUCCESS;
++   }
++
+    struct pvr_sub_cmd_transfer *sub_cmd;
+    VkResult result;
+ 
 --- a/src/imagination/vulkan/pvr_arch_job_transfer.c
 +++ b/src/imagination/vulkan/pvr_arch_job_transfer.c
-@@ -73,6 +73,16 @@ enum pvr_paired_tiles {
-    PVR_PAIRED_TILES_Y
- };
- 
-+/* Clip blits write an ISP control stream. How it looks in the first version of
-+ * the simple internal parameter format is not known: the ISP locks up on the
-+ * one written for the others.
-+ */
-+static inline bool pvr_has_clip_blit(const struct pvr_device_info *dev_info)
-+{
-+   return !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ||
-+          PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2);
-+}
-+
- struct pvr_transfer_wa_source {
-    uint32_t src_offset;
-    uint32_t mapping_count;
-@@ -1919,6 +1929,14 @@ pvr_dma_texture_floats(const struct pvr_
+@@ -1919,6 +1919,14 @@ pvr_dma_texture_floats(const struct pvr_
           float offset = 0.0f;
           float tmp;
  
@@ -44,7 +65,7 @@ Generated-by: LLM
           dst_x = mapping->flip_x ? -(int32_t)dst_rect.extent.width
                                   : dst_rect.extent.width;
           dst_y = mapping->flip_y ? -(int32_t)dst_rect.extent.height
-@@ -5043,8 +5061,13 @@ pvr_map_clip_rects(struct pvr_transfer_c
+@@ -5043,8 +5051,13 @@ pvr_map_clip_rects(struct pvr_transfer_c
              VkRect2D *clip_rects = pass->clip_rects;
              bool merged = false;
  
@@ -60,7 +81,7 @@ Generated-by: LLM
                 if (clip_rects[k].offset.y == mappings[j].dst_rect.offset.y &&
                     clip_rects[k].extent.height ==
                        mappings[j].dst_rect.extent.height &&
-@@ -5671,7 +5694,10 @@ static VkResult pvr_3d_copy_blit(struct
+@@ -5671,7 +5684,10 @@ static VkResult pvr_3d_copy_blit(struct
     }
  
     if (pass_idx == 0U) {
@@ -72,7 +93,7 @@ Generated-by: LLM
  
        if (state->custom_mapping.texel_extend_src > 1U)
           state->custom_mapping.texel_extend_dst = 1U;
-@@ -5689,8 +5715,9 @@ static VkResult pvr_3d_copy_blit(struct
+@@ -5689,8 +5705,9 @@ static VkResult pvr_3d_copy_blit(struct
  
        pvr_modify_command(&state->custom_mapping, pass_idx, active_cmd);
  
@@ -84,6 +105,37 @@ Generated-by: LLM
           result =
              pvr_3d_clip_blit(ctx, active_cmd, prep_data, pass_idx, finished_out);
        } else {
+--- a/src/imagination/vulkan/pvr_job_transfer.h
++++ b/src/imagination/vulkan/pvr_job_transfer.h
+@@ -24,6 +24,7 @@
+ #ifndef PVR_JOB_TRANSFER_H
+ #define PVR_JOB_TRANSFER_H
+ 
++#include "pvr_device_info.h"
+ #include <stdint.h>
+ #include <vulkan/vulkan.h>
+ 
+@@ -50,4 +51,20 @@ VkResult PVR_PER_ARCH(transfer_job_submi
+ 
+ #define pvr_arch_transfer_job_submit PVR_PER_ARCH(transfer_job_submit)
+ 
++/* Clip blits write an ISP control stream. How it looks in the first version of
++ * the simple internal parameter format is not known: the ISP locks up on the
++ * one written for the others.
++ */
++static inline bool pvr_has_clip_blit(const struct pvr_device_info *dev_info)
++{
++   return !PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ||
++          PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format_v2);
++}
++
++/** Whether one aspect of a depth stencil surface can be written on its own. */
++static inline bool pvr_has_ds_merge(const struct pvr_device_info *dev_info)
++{
++   return pvr_has_clip_blit(dev_info) || PVR_HAS_ENHANCEMENT(dev_info, 42064);
++}
++
+ #endif /* PVR_JOB_TRANSFER_H */
 --- a/src/imagination/vulkan/rogue/pvr_blit.c
 +++ b/src/imagination/vulkan/rogue/pvr_blit.c
 @@ -1453,7 +1453,7 @@ static VkResult pvr_cmd_copy_buffer_regi

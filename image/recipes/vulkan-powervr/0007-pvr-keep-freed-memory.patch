@@ -7,17 +7,6 @@ Settings while scrolling, with the patch before: 27 -> 7 ms.
 
 Generated-by: LLM
 
---- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-+++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
-@@ -1192,7 +1192,7 @@ static void pvr_setup_pbe_state(
-     * level?
-     */
-    surface_params.addr = PVR_DEV_ADDR_OFFSET(
--      image->vma->dev_addr,
-+      image->dev_addr,
-       plane->layer_size * view_index +
-          plane->mip_levels[iview->vk.base_mip_level].offset);
- 
 --- a/src/imagination/vulkan/pvr_arch_device.c
 +++ b/src/imagination/vulkan/pvr_arch_device.c
 @@ -880,6 +880,7 @@ VkResult PVR_PER_ARCH(create_device)(str
@@ -187,13 +176,15 @@ Generated-by: LLM
  VkResult pvr_AllocateMemory(VkDevice _device,
                              const VkMemoryAllocateInfo *pAllocateInfo,
                              const VkAllocationCallbacks *pAllocator,
-@@ -218,16 +345,22 @@ VkResult pvr_AllocateMemory(VkDevice _de
+@@ -218,25 +345,38 @@ VkResult pvr_AllocateMemory(VkDevice _de
     if (!mem)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
  
 +   mem->bo = NULL;
 +   mem->vma = NULL;
 +   mem->is_shared = false;
++
++   bool zero_initialize = false;
 +
     vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
        switch ((unsigned)sType) {
@@ -210,18 +201,34 @@ Generated-by: LLM
           break;
        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
           /* We don't have particular optimizations associated with memory
-@@ -283,7 +416,9 @@ VkResult pvr_AllocateMemory(VkDevice _de
+           * allocations that won't be suballocated to multiple resources.
+           */
+          break;
+-      case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
+-         /* We're not yet using any of the flags provided. */
++      case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: {
++         const VkMemoryAllocateFlagsInfo *flags_info = (const void *)ext;
++
++         /* New memory is zero, that of the cache is not. */
++         if (flags_info->flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
++            zero_initialize = true;
+          break;
++      }
+       default:
+          vk_debug_ignored_stype(sType);
+          break;
+@@ -283,7 +423,9 @@ VkResult pvr_AllocateMemory(VkDevice _de
         * If the import fails, we leave the file descriptor open.
         */
        close(fd_info->fd);
 -   } else {
 +      mem->is_shared = true;
-+   } else if (mem->is_shared ||
++   } else if (mem->is_shared || zero_initialize ||
 +              !pvr_device_memory_cache_get(device, aligned_alloc_size, mem)) {
        /* Align physical allocations to the page size of the heap that will be
         * used when binding device memory (see pvr_bind_memory()) to ensure the
         * entire allocation can be mapped.
-@@ -344,6 +479,8 @@ VkResult pvr_GetMemoryFdKHR(VkDevice _de
+@@ -344,6 +486,8 @@ VkResult pvr_GetMemoryFdKHR(VkDevice _de
        pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
        pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
  
@@ -230,7 +237,7 @@ Generated-by: LLM
     return device->ws->ops->buffer_get_fd(mem->bo, pFd);
  }
  
-@@ -398,7 +535,8 @@ void pvr_FreeMemory(VkDevice _device,
+@@ -398,7 +542,8 @@ void pvr_FreeMemory(VkDevice _device,
     if (mem->bo->map)
        device->ws->ops->buffer_unmap(mem->bo, false);
  
@@ -240,7 +247,7 @@ Generated-by: LLM
  
     vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
  }
-@@ -537,6 +675,33 @@ VkResult pvr_bind_memory(struct pvr_devi
+@@ -537,6 +682,33 @@ VkResult pvr_bind_memory(struct pvr_devi
     assert(offset % alignment == 0);
     assert(offset < mem->bo->size);
  
@@ -274,7 +281,7 @@ Generated-by: LLM
     result = device->ws->ops->heap_alloc(device->heaps.general_heap,
                                          virt_size,
                                          alignment,
-@@ -587,7 +752,8 @@ VkResult pvr_BindBufferMemory2(VkDevice
+@@ -587,7 +759,8 @@ VkResult pvr_BindBufferMemory2(VkDevice
        if (result != VK_SUCCESS) {
           while (i--) {
              VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
