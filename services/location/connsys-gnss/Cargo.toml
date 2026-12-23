@@ -1,0 +1,14 @@
+[package]
+name = "connsys-gnss"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "GNSS engine for the receiver in MediaTek's connectivity subsystem"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true

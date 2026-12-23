@@ -1,0 +1,16 @@
+# The GNSS engine for MediaTek's connectivity subsystem (services/location/connsys-gnss).
+# Build: image/pack connsys-gnss
+pkgname=connsys-gnss
+pkgdesc="GNSS engine for the receiver in MediaTek's connectivity subsystem"
+license=(GPL-2.0-or-later)
+_src=$startdir/../../../services/location/connsys-gnss
+. "$startdir/../recipe.sh"
+depends=(glibc gcc-libs curl gzip)
+
+build() {
+  make -C "$_src" TARGET=$TARGET
+}
+
+package() {
+  make -C "$_src" install TARGET=$TARGET DESTDIR="$pkgdir"
+}
