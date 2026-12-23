@@ -1,0 +1,12 @@
+[Unit]
+Description=Install the newer packages the boot image carries
+ConditionDirectoryNotEmpty=/usr/lib/modules/%v/packages
+After=pacman-keyring.service phonewave-flashed-packages.service phonewave-tail-packages.service
+Before=dmail.service braun.service denial.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/modules/%v/libexec/newer-packages
+
+[Install]
+WantedBy=multi-user.target

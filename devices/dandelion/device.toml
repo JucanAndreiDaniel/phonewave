@@ -1,0 +1,30 @@
+# Xiaomi Redmi 9A.
+codename = "dandelion"
+model = "Xiaomi Redmi 9A"
+chassis = "handset"
+soc = "mt6765"
+dtb = "mediatek/mt6762g-xiaomi-dandelion.dtb"
+
+[display]
+panel = "xiaomi,dandelion-ft8006s"
+resolution = [720, 1600]
+refresh_hz = [60]
+
+[gpu]
+# PowerVR GE8320 (Rogue), on powervr.
+compatible = "img,img-rogue"
+
+[haptics]
+actuator = "MT6357 VIBR LDO ERM"
+input_name = "regulator-haptic"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true

@@ -1,0 +1,9 @@
+# The image has no renderer for a PowerVR GPU.
+mesa-powervr
+# The modem reads its calibration through this one.
+mtk-ccci-fsd
+# Newer than the published ones, which do not know this phone yet
+# (libexec/newer-packages): two SIM slots, the cameras, the sound card.
+dmail
+braun
+alsa-ucm-phonewave
