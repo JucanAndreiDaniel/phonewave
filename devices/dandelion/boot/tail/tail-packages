@@ -1,5 +1,7 @@
-# The image has no renderer for a PowerVR GPU.
+# The image has no renderer for a PowerVR GPU: the driver and the firmware,
+# with the CPU to fall back to.
 mesa-powervr
+vulkan-powervr
 # The modem reads its calibration through this one.
 mtk-ccci-fsd
 # The engine of the GNSS receiver.

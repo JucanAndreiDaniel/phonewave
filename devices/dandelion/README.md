@@ -6,13 +6,14 @@ else of the boot chain is ever written.
 
 What works, by the kernel's tree: display, touch and double tap, Wi-Fi,
 Bluetooth, sound, both cameras, the sensors, the SD card, vibration, USB,
-charging, sleep and the modem (calls ring, LTE data; no call audio yet).
+charging, sleep, the GPU and the modem (calls ring, LTE data; no call audio yet).
 
 ## What the tail adds
 
-- `mesa-powervr`: Denial draws on the CPU, since no Vulkan or GL driver runs
-  it on the PowerVR GE8320 yet. Droidloom needs a GPU too, so its setup,
-  which would hold up each boot for half a minute, is masked.
+- `vulkan-powervr` and `mesa-powervr`: Denial draws on the PowerVR GE8320,
+  through Vulkan and Zink, or on the CPU when the GPU does not start.
+  Droidloom knows no PowerVR yet, so its setup, which would hold up each boot
+  for half a minute, is masked.
 - `mtk-ccci-fsd`: gives the modem its calibration, from partitions that are
   mounted read-only.
 - `dmail`, `braun` and `alsa-ucm-phonewave`: newer than the published ones,
