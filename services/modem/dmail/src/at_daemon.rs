@@ -1015,6 +1015,8 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
 
     st.refresh_modem(d).await;
     st.maybe_connect_data(d).await;
+    // A time, not a wait: events that keep coming must not put it off.
+    let mut poll_at = Instant::now() + POLL_INTERVAL;
 
     enum Ev {
         Urc(Urc),
@@ -1030,12 +1032,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             continue;
         }
 
-        let tick_dur = match st.retry_at {
-            Some(at_t) => at_t
-                .saturating_duration_since(Instant::now())
-                .min(POLL_INTERVAL),
-            None => POLL_INTERVAL,
-        };
+        let tick_at = st.retry_at.map_or(poll_at, |at_t| at_t.min(poll_at));
 
         let ev = {
             let urc_rx = &st.at.urc_rx;
@@ -1064,7 +1061,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
                             }
                         },
                         async {
-                            Timer::after(tick_dur).await;
+                            Timer::at(tick_at).await;
                             Ev::Tick
                         },
                     ),
@@ -1083,6 +1080,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             }
             Ev::Tick => {
                 st.refresh_modem(d).await;
+                poll_at = Instant::now() + POLL_INTERVAL;
                 if let Some(at_t) = st.retry_at
                     && Instant::now() >= at_t
                 {
