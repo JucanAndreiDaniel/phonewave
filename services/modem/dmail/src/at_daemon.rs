@@ -1396,10 +1396,18 @@ impl AtLife {
         let address =
             parse_cgpaddr(&addr_lines).ok_or_else(|| "no IPv4 address in +CGPADDR".to_string())?;
 
-        let (dns, mtu) = match self.at.cmd("AT+CGCONTRDP=1").await {
-            Ok(lines) => parse_cgcontrdp(&lines),
-            Err(_) => (Vec::new(), None),
-        };
+        // The modem may know the address before the name servers.
+        let mut dns = Vec::new();
+        let mut mtu = None;
+        for _ in 0..5 {
+            if let Ok(lines) = self.at.cmd("AT+CGCONTRDP=1").await {
+                (dns, mtu) = parse_cgcontrdp(&lines);
+            }
+            if !dns.is_empty() {
+                break;
+            }
+            Timer::after(Duration::from_millis(400)).await;
+        }
 
         let (iface, eif_id) = match chosen_eif {
             Some((id, idx)) => {
