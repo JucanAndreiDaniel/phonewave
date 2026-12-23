@@ -1295,19 +1295,55 @@ reply_i32:
 	write_ccci_reply(fs_fd, CCCI_FS_TX, resv, op_id, out, 1);
 }
 
+/*
+ * ro.product.device, as Android has it: "dandelion" of the device tree's
+ * "xiaomi,dandelion". Xiaomi's modem firmware compares it with the signed
+ * calibration data and stops if it is missing.
+ */
+static size_t device_name(char *name, size_t size)
+{
+	char compat[128] = {0};
+	const char *comma;
+	ssize_t n;
+	int fd;
+
+	fd = open("/proc/device-tree/compatible", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, compat, sizeof(compat) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	comma = strchr(compat, ',');
+	if (!comma || strlen(comma + 1) >= size)
+		return 0;
+	strcpy(name, comma + 1);
+	return strlen(name);
+}
+
 static void handle_rpc_req(int rpc_fd, uint32_t resv, uint32_t op_id,
 			   const struct tlv_pkt *pkts, uint32_t npkts)
 {
 	struct tlv_pkt out[2];
 	int32_t ret = 0;
 
-	(void)pkts;
-	(void)npkts;
-
 	if (op_id == RPC_OP_QUERY_AP_SYS_PROP) {
-		uint8_t empty[64] = {0};
+		static const char prop[] = "ro.product.device";
+		uint8_t value[64] = {0};
+		uint32_t len = sizeof(value);
+
+		/*
+		 * The result is the length of the value. The modem has room for
+		 * 32 bytes of it.
+		 */
+		if (npkts >= 1 && pkts[0].len >= sizeof(prop) - 1 &&
+		    !memcmp(pkts[0].data, prop, sizeof(prop) - 1)) {
+			ret = (int32_t)device_name((char *)value, 32);
+			if (ret)
+				len = (uint32_t)ret + 1;
+		}
 		out[0] = (struct tlv_pkt){ (const uint8_t *)&ret, 4 };
-		out[1] = (struct tlv_pkt){ empty, sizeof(empty) };
+		out[1] = (struct tlv_pkt){ value, len };
 		write_ccci_reply(rpc_fd, CCCI_RPC_TX, resv, op_id, out, 2);
 		return;
 	}
