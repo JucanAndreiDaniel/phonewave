@@ -912,7 +912,6 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
     for init in [
         "ATE0",
         "AT+CMEE=2",
-        "AT+CEMODE=2",
         "AT+CREG=2",
         "AT+CEREG=2",
         "AT+C5GREG=2",
@@ -924,6 +923,16 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         if let Err(e) = at.cmd(init).await {
             log(format!("init {init}: {e}"));
         }
+    }
+
+    // Data-centric. A modem that is registering goes silent when it is told
+    // again, so only a change is worth it.
+    let data_centric = at
+        .cmd("AT+CEMODE?")
+        .await
+        .is_ok_and(|ls| ls.iter().any(|l| l.trim() == "+CEMODE: 2"));
+    if !data_centric && let Err(e) = at.cmd("AT+CEMODE=2").await {
+        log(format!("AT+CEMODE=2: {e}"));
     }
 
     // Bring RF online (or off if airplane mode was saved)
