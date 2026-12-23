@@ -33,6 +33,21 @@ const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 const RADIO_OFF: Duration = Duration::from_secs(2);
 const DEFAULT_MTU: u32 = 1416;
+/// The modem needs about a second to find a card. Without one for this long,
+/// the other slot gets its turn.
+const NO_CARD: Duration = Duration::from_secs(3);
+/// What the modem keeps for each SIM, and refuses before the SIM is there.
+/// `EDALLOW` lets this SIM carry data; a modem that has no such command
+/// always does.
+const SIM_INIT: [&str; 7] = [
+    "AT+CREG=2",
+    "AT+CEREG=2",
+    "AT+COPS=3,0",
+    "AT+CMGF=0",
+    "AT+CNMI=2,2,0,1,0",
+    "AT+CLIP=1",
+    "AT+EDALLOW=1",
+];
 
 fn log(what: impl std::fmt::Display) {
     eprintln!("dmail(at): {what}");
@@ -412,7 +427,32 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
     }
 }
 
+/// Where the SIM was looked for.
+#[derive(Default)]
+struct SlotState {
+    /// The modem has one slot.
+    single: bool,
+    empty_since: Option<Instant>,
+}
+
+fn other_slot(slot: u8) -> u8 {
+    if slot == 2 { 1 } else { 2 }
+}
+
+/// The slots have the channels 4 and 5.
+fn slot_command(slot: u8) -> String {
+    format!("AT+ESUO={}", slot + 3)
+}
+
 /* ---------- AT response parsers ---------- */
+
+/// `+ESIMS: 1`: a card is there.
+fn parse_esims(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix("+ESIMS:")?.trim().parse::<u32>().ok())
+        == Some(1)
+}
 
 fn parse_quoted(s: &str) -> String {
     let s = s.trim();
@@ -797,6 +837,7 @@ struct AtLife {
     props: ModemProps,
     imsi: Option<String>,
     rat_configured: bool,
+    slot: SlotState,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -963,6 +1004,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         props,
         imsi: None,
         rat_configured: false,
+        slot: SlotState::default(),
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1061,6 +1103,59 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
 }
 
 impl AtLife {
+    async fn has_card(&self) -> bool {
+        match self.at.cmd("AT+ESIMS?").await {
+            Ok(lines) => parse_esims(&lines),
+            Err(_) => true,
+        }
+    }
+
+    /// Sends the commands from here on to the SIM in `slot`. False on a modem
+    /// that has one slot.
+    async fn select_slot(&mut self, slot: u8) -> bool {
+        self.at.cmd(&slot_command(slot)).await.is_ok()
+    }
+
+    /// Whether there is a SIM. One SIM is used at a time: the one in the slot
+    /// the person chose, or the one in the other slot while that is empty.
+    async fn find_card(&mut self, wanted: u8) -> bool {
+        if self.has_card().await {
+            self.slot.empty_since = None;
+            return true;
+        }
+        let since = *self.slot.empty_since.get_or_insert_with(Instant::now);
+        if self.slot.single || since.elapsed() < NO_CARD {
+            return false;
+        }
+        for slot in [wanted, other_slot(wanted)] {
+            if !self.select_slot(slot).await {
+                self.slot.single = true;
+                return false;
+            }
+            if self.has_card().await {
+                log(format!("SIM in slot {slot}"));
+                self.use_slot(slot).await;
+                return true;
+            }
+        }
+        self.select_slot(wanted).await;
+        false
+    }
+
+    /// Turns the radio on for the SIM in `slot` and off for the other one,
+    /// which would register too.
+    async fn use_slot(&mut self, slot: u8) {
+        for (slot, command) in [(other_slot(slot), "AT+CFUN=4"), (slot, "AT+CFUN=1")] {
+            if self.select_slot(slot).await
+                && let Err(e) = self.at.cmd_timeout(command, Duration::from_secs(10)).await
+            {
+                log(format!("slot {slot}: {command}: {e}"));
+            }
+        }
+        self.slot.empty_since = None;
+        self.props.sim_slot = slot;
+    }
+
     async fn refresh_modem(&mut self, d: &Daemon<'_>) {
         self.props.radio_powered = d.settings.radio_enabled;
         if !d.settings.radio_enabled {
@@ -1074,18 +1169,7 @@ impl AtLife {
             return;
         }
         // 1. SIM presence & PIN state
-        let sim_present = match self.at.cmd("AT+ESIMS?").await {
-            Ok(lines) => lines
-                .iter()
-                .find_map(|l| {
-                    l.strip_prefix("+ESIMS:")
-                        .and_then(|r| r.trim().parse::<u32>().ok())
-                })
-                .is_some_and(|v| v == 1),
-            Err(_) => true,
-        };
-
-        if !sim_present {
+        if !self.find_card(d.settings.sim_slot).await {
             self.props.state = "no-sim".into();
             self.props.technology = "none".into();
             self.props.signal = 0;
@@ -1133,6 +1217,11 @@ impl AtLife {
             {
                 log(format!("SIM ready, IMSI prefix {}...", &imsi[..5]));
                 self.imsi = Some(imsi.clone());
+                for init in SIM_INIT {
+                    if let Err(e) = self.at.cmd(init).await {
+                        log(format!("{init}: {e}"));
+                    }
+                }
             }
             if let Ok(lines) = self.at.cmd("AT+CNUM").await
                 && let Some(num) = parse_cnum(&lines)
@@ -1837,11 +1926,28 @@ impl AtLife {
                 return Some(End::Restart);
             }
             Command::SetSimSlot(slot, reply) => {
+                if !self.calls.is_empty() {
+                    let _ = reply.try_send(Err(Error::Failed("call in progress".into())));
+                    return None;
+                }
                 d.settings.sim_slot = slot;
                 let _ = config::save(&d.state_dir, config::SIM_SLOT, slot);
-                self.props.sim_slot = slot;
+                if slot != self.props.sim_slot {
+                    self.disconnect_data(d, "disconnected").await;
+                    self.imsi = None;
+                    self.rat_configured = false;
+                    self.props.number.clear();
+                    if d.settings.radio_enabled {
+                        self.use_slot(slot).await;
+                    } else {
+                        self.select_slot(slot).await;
+                        self.props.sim_slot = slot;
+                    }
+                }
                 d.bus.publish_modem(&self.props);
                 let _ = reply.try_send(Ok(()));
+                self.refresh_modem(d).await;
+                self.maybe_connect_data(d).await;
             }
             Command::SetDeliveryReports(on, reply) => {
                 d.settings.delivery_reports = on;
@@ -1914,6 +2020,17 @@ impl AtLife {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_slot_with_the_card() {
+        let there = |l: &str| parse_esims(&[l.to_string()]);
+        assert!(there("+ESIMS: 1"));
+        assert!(!there("+ESIMS: 0"));
+        assert!(!there("+CREG: 1"));
+        assert_eq!(slot_command(1), "AT+ESUO=4");
+        assert_eq!(slot_command(other_slot(1)), "AT+ESUO=5");
+        assert_eq!(other_slot(2), 1);
+    }
 
     #[test]
     fn parses_mtk_responses() {
