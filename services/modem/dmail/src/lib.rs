@@ -6,6 +6,7 @@ pub mod at_daemon;
 pub mod bcm;
 pub mod bus;
 pub mod config;
+pub mod connsys;
 pub mod daemon;
 pub mod data;
 pub mod geoclue;
