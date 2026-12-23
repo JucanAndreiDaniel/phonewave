@@ -1,0 +1,121 @@
+# Mesa's Vulkan driver and the firmware for phones with a PowerVR GE8320.
+# Build: image/pack vulkan-powervr
+#
+# The driver of a newer Mesa than mesa-denial's, on which every compute job
+# locks the GPU up. OpenGL comes through Zink of mesa-powervr. Denial takes
+# both when the GPU is there, and the CPU when it is not (start).
+#
+# The compiler's helper programs run here, not on the phone: they need the
+# workstation's clang, llvm, libclc and spirv-llvm-translator.
+pkgname=vulkan-powervr
+_commit=f09f7bb330eede58cd775bec8a6b5b8d91e43faa
+_firmware=8a58f81883f7be458daa34e418cc4079f995b279
+pkgver=27.0.0_devel.20261222.${_commit:0:8}
+pkgrel=1
+pkgdesc="Vulkan driver and firmware for the PowerVR GE8320"
+url="https://www.mesa3d.org/"
+arch=(aarch64)
+license=("MIT AND LicenseRef-powervr-firmware")
+options=(!strip !debug !lto)
+depends=(mesa-powervr expat glibc libdrm libgcc libstdc++ libx11 libxcb
+         libxshmfence vulkan-icd-loader wayland xcb-util-keysyms zlib zstd)
+_fw=https://gitlab.freedesktop.org/imagination/linux-firmware/-/raw/$_firmware
+source=("mesa-$_commit.tar.gz::https://gitlab.freedesktop.org/mesa/mesa/-/archive/$_commit/mesa-$_commit.tar.gz"
+        "$_fw/powervr/rogue_22.87.104.18_v1.fw"
+        "$_fw/LICENSE.powervr"
+        0001-pvr-GE8320.patch
+        0002-pco-hoist-flat-loads.patch
+        denial.conf
+        start)
+sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
+            '8483f650788da9fee0e26ef43c2a97248579280a77db56a24aeb3bf815ca3c9b'
+            '1c9aa6bd6703a7ce1cdb879542fa1d8aca115a327bd819b193c971de9c53f402'
+            'dadf12bfae4cad79c6f3459baed4c01cd244c721f6d601c59faac892901d9a4b'
+            'ad5dbff70456da6e2dd43efa645c533e3baa90b19ebbc4fa77be43b4edd1536e'
+            '73d66d55f1666613e6b783e67ae18dfab2af73937564bb9bb2345ad0bd0e12a0'
+            'e32b6ef906a6952b0e5a3d0b061123aa16c26c7b7cfa1de15812d3b9bea79c3f')
+# Unpacked in prepare: a second run would patch a patched tree.
+noextract=("mesa-$_commit.tar.gz")
+. "$startdir/../../cross.sh"
+
+prepare() {
+  local patch
+  rm -rf "mesa-$_commit" host build
+  bsdtar -xf "mesa-$_commit.tar.gz"
+  for patch in 000*.patch; do
+    patch -d "mesa-$_commit" -p1 < "$patch"
+  done
+  mkdir -p pkgconfig tools
+  sed 's|^pkgdatadir=.*|pkgdatadir=/usr/share/wayland-protocols|' \
+    /usr/share/pkgconfig/wayland-protocols.pc > pkgconfig/wayland-protocols.pc
+  cat > cross.ini <<EOF
+[binaries]
+c = 'aarch64-linux-gnu-gcc'
+cpp = 'aarch64-linux-gnu-g++'
+ar = 'aarch64-linux-gnu-ar'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_args = ['--sysroot=$sysroot']
+cpp_args = ['--sysroot=$sysroot']
+c_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+cpp_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib']
+
+[properties]
+sys_root = '$sysroot'
+pkg_config_libdir = ['$srcdir/pkgconfig', '$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOF
+}
+
+_common=(--buildtype plain --optimization 2 --wrap-mode nofallback
+         -D b_ndebug=true -D gallium-drivers= -D vulkan-drivers=imagination
+         -D opengl=false -D glx=disabled -D egl=disabled -D gbm=disabled
+         -D gles1=disabled -D gles2=disabled -D html-docs=disabled
+         -D android-libbacktrace=disabled -D libunwind=disabled
+         -D valgrind=disabled -D video-codecs=)
+
+build() {
+  local jobs=$(($(nproc) - 2))
+  unset CFLAGS CXXFLAGS LDFLAGS
+
+  # The helper programs, for this machine.
+  env -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+    meson setup "mesa-$_commit" host "${_common[@]}" -D platforms= \
+    -D llvm=enabled -D mesa-clc=enabled -D install-mesa-clc=true \
+    -D precomp-compiler=enabled -D install-precomp-compiler=true
+  local tools=(mesa_clc vtn_bindgen2 pco_clc pdsc_precomp) tool path
+  meson compile -C host -j "$jobs" "${tools[@]/%/:executable}"
+  for tool in "${tools[@]}"; do
+    path=$(find "$srcdir/host" -name "$tool" -type f -perm -u+x | head -n 1)
+    ln -sf "$path" "tools/$tool"
+  done
+
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
+  export PKG_CONFIG_FDO_SYSROOT_RULES=1 PATH="$srcdir/tools:$PATH"
+  meson setup "mesa-$_commit" build --cross-file cross.ini "${_common[@]}" \
+    --prefix /usr/lib/mesa-powervr --libdir . -D platforms=wayland,x11 \
+    -D llvm=disabled -D mesa-clc=system -D precomp-compiler=system
+  meson compile -C build -j "$jobs"
+}
+
+package() {
+  local lib=/usr/lib/mesa-powervr
+  install -Dm755 build/src/imagination/vulkan/libvulkan_powervr_mesa.so \
+    "$pkgdir$lib/libvulkan_powervr_mesa.so"
+  aarch64-linux-gnu-strip --strip-unneeded "$pkgdir$lib/libvulkan_powervr_mesa.so"
+  install -Dm644 /dev/stdin "$pkgdir$lib/powervr_icd.json" <<EOF
+{"file_format_version":"1.0.0","ICD":{"api_version":"1.3.0","library_path":"$lib/libvulkan_powervr_mesa.so"}}
+EOF
+  install -Dm755 start "$pkgdir$lib/start"
+  install -Dm644 denial.conf "$pkgdir/usr/lib/systemd/system/denial.service.d/60-vulkan-powervr.conf"
+  install -Dm644 rogue_22.87.104.18_v1.fw -t "$pkgdir/usr/lib/firmware/powervr"
+  install -Dm644 LICENSE.powervr -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 "mesa-$_commit/docs/license.rst" -t "$pkgdir/usr/share/licenses/$pkgname"
+}

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Before Denial: chooses what draws it, the GPU or the CPU (mesa-powervr).
+driver=/sys/bus/platform/drivers/powervr
+env=/run/mesa-powervr.env
+: > "$env"
+
+# The kernel wanted the firmware before this package was there: the first
+# start of a phone.
+if [ -d "$driver" ] && ! ls -d "$driver"/*.gpu > /dev/null 2>&1; then
+	for gpu in /sys/bus/platform/devices/*.gpu; do
+		[ -e "$gpu" ] && echo "${gpu##*/}" > "$driver/bind"
+	done 2> /dev/null
+	sleep 0.5
+fi
+
+for node in /sys/class/drm/renderD*; do
+	[ "$(basename "$(readlink "$node/device/driver")")" = powervr ] || continue
+	cat > "$env" <<-EOF
+		LIBGL_ALWAYS_SOFTWARE=0
+		MESA_LOADER_DRIVER_OVERRIDE=zink
+		VK_DRIVER_FILES=/usr/lib/mesa-powervr/powervr_icd.json
+		PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
+		MESA_VK_VERSION_OVERRIDE=1.3
+		ZINK_DEBUG=flushsync
+	EOF
+	exit 0
+done
+echo "no PowerVR GPU: Denial draws on the CPU"

@@ -1,0 +1,411 @@
+Read what is the same for a whole primitive in the vertex shader.
+
+UI renderers pass the index of a record in a flat input and read the record in
+each fragment. A load costs a fragment about 3 ns per vec4 on a GE8320; a
+flat input costs next to nothing. Full-screen layers of Denial's shape shader:
+rectangle 27.8 -> 15.9 ms, gradient 51.9 -> 31.4 ms, identical pictures.
+
+--- a/src/imagination/pco/meson.build
++++ b/src/imagination/pco/meson.build
+@@ -18,6 +18,7 @@
+   'pco_nir.c',
+   'pco_nir_alu.c',
+   'pco_nir_compute.c',
++  'pco_nir_hoist_loads.c',
+   'pco_nir_io.c',
+   'pco_nir_lower_null_descriptors.c',
+   'pco_nir_preamble.c',
+--- a/src/imagination/pco/pco_debug.c
++++ b/src/imagination/pco/pco_debug.c
+@@ -43,6 +43,7 @@
+      "Skip attempting to allocate temps with the optimal amount during RA." },
+    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
+    { "preamble", PCO_DEBUG_PREAMBLE, "Enable preamble shader." },
++   { "no_hoist", PCO_DEBUG_NO_HOIST, "Keep buffer loads in the fragment shader." },
+    DEBUG_NAMED_VALUE_END,
+ };
+ 
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -71,6 +71,7 @@
+    PCO_DEBUG_RA_SKIP_OPT = BITFIELD64_BIT(7),
+    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
+    PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
++   PCO_DEBUG_NO_HOIST = BITFIELD64_BIT(10),
+ };
+ 
+ extern uint64_t pco_debug;
+@@ -1813,6 +1814,8 @@
+ bool pco_index(pco_shader *shader, bool skip_ssa);
+ bool pco_opt_comp_only_vecs(pco_shader *shader);
+ bool pco_nir_compute_instance_check(nir_shader *shader);
++bool pco_nir_hoist_flat_loads(nir_shader *producer, nir_shader *consumer);
++
+ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
+ bool pco_nir_link_multiview(nir_shader *producer,
+                             nir_shader *consumer,
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -765,6 +765,11 @@
+    pco_nir_link_multiview(producer, consumer, consumer_data);
+    pco_nir_link_clip_cull_vars(producer, consumer);
+ 
++   if (!PCO_DEBUG(NO_HOIST) && pco_nir_hoist_flat_loads(producer, consumer)) {
++      nir_validate_shader(producer, "after pco_nir_hoist_flat_loads");
++      nir_validate_shader(consumer, "after pco_nir_hoist_flat_loads");
++   }
++
+    nir_lower_io_array_vars_to_elements(producer, consumer);
+    nir_validate_shader(producer, "after nir_lower_io_array_vars_to_elements");
+    nir_validate_shader(consumer, "after nir_lower_io_array_vars_to_elements");
+--- a/src/imagination/pco/pco_nir_hoist_loads.c
++++ b/src/imagination/pco/pco_nir_hoist_loads.c
+@@ -0,0 +1,288 @@
++/*
++ * Copyright © 2026 The Mesa contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * \file pco_nir_hoist_loads.c
++ *
++ * \brief Moves buffer loads that are the same for a whole primitive from the
++ * fragment to the vertex shader.
++ *
++ * A load from a buffer costs a fragment many times what an iterated value
++ * does. UI renderers pass the index of a record in a flat input and read the
++ * record in each fragment: read it once per vertex and pass it on flat.
++ */
++
++#include "nir.h"
++#include "nir_builder.h"
++#include "nir_deref.h"
++#include "pco_internal.h"
++#include "util/hash_table.h"
++#include "util/macros.h"
++
++/** What the hardware iterates, in vec4s. */
++#define MAX_VARYINGS 16U
++
++struct hoist_state {
++   nir_builder b;
++   nir_shader *fs;
++   nir_function_impl *vs_impl;
++
++   /** nir_def of the fragment shader -> its value in the vertex shader. */
++   struct hash_table *remap;
++   /** nir_def of the fragment shader -> whether it can be computed there. */
++   struct hash_table *can;
++};
++
++/** The value the vertex shader stores to a flat output, if there is one. */
++static nir_def *flat_output_value(struct hoist_state *state,
++                                  const nir_variable *in)
++{
++   nir_def *value = NULL;
++
++   nir_foreach_block (block, state->vs_impl) {
++      nir_foreach_instr (instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_deref)
++            continue;
++
++         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++         if (!nir_deref_mode_is(deref, nir_var_shader_out))
++            continue;
++
++         nir_variable *out = nir_deref_instr_get_variable(deref);
++         if (!out)
++            return NULL;
++         if (out->data.location != in->data.location ||
++             out->data.location_frac != in->data.location_frac)
++            continue;
++
++         /* One store of all of it, whatever way the shader takes. */
++         if (value || deref->deref_type != nir_deref_type_var ||
++             out->type != in->type ||
++             block->cf_node.parent != &state->vs_impl->cf_node ||
++             nir_intrinsic_write_mask(intr) !=
++                nir_component_mask(intr->num_components))
++            return NULL;
++
++         value = intr->src[1].ssa;
++      }
++   }
++
++   return value;
++}
++
++static bool can_hoist(struct hoist_state *state, nir_def *def);
++
++static bool can_hoist_src(nir_src *src, void *state)
++{
++   return can_hoist(state, src->ssa);
++}
++
++static bool is_flat_input(nir_deref_instr *deref)
++{
++   if (deref->deref_type != nir_deref_type_var ||
++       !nir_deref_mode_is(deref, nir_var_shader_in))
++      return false;
++
++   return deref->var->data.interpolation == INTERP_MODE_FLAT &&
++          deref->var->data.location >= VARYING_SLOT_VAR0;
++}
++
++static bool is_constant_buffer_load(nir_intrinsic_instr *intr)
++{
++   enum gl_access_qualifier access = nir_intrinsic_access(intr);
++
++   return nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_ssbo) &&
++          (access & ACCESS_NON_WRITEABLE) &&
++          !(access & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
++          intr->def.bit_size == 32;
++}
++
++static bool can_hoist_instr(struct hoist_state *state, nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++      return true;
++
++   case nir_instr_type_alu:
++      return nir_foreach_src(instr, can_hoist_src, state);
++
++   case nir_instr_type_deref: {
++      nir_deref_instr *deref = nir_instr_as_deref(instr);
++      return nir_deref_mode_is(deref, nir_var_mem_ssbo) &&
++             deref->deref_type != nir_deref_type_var &&
++             nir_foreach_src(instr, can_hoist_src, state);
++   }
++
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_vulkan_resource_index:
++      case nir_intrinsic_vulkan_resource_reindex:
++      case nir_intrinsic_load_vulkan_descriptor:
++         return nir_foreach_src(instr, can_hoist_src, state);
++
++      case nir_intrinsic_load_deref: {
++         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++         if (is_flat_input(deref))
++            return flat_output_value(state, deref->var) != NULL;
++
++         /* Only what every fragment loads: nothing else is known to be there. */
++         return is_constant_buffer_load(intr) &&
++                instr->block ==
++                   nir_start_block(nir_shader_get_entrypoint(state->fs)) &&
++                nir_foreach_src(instr, can_hoist_src, state);
++      }
++
++      default:
++         return false;
++      }
++   }
++
++   default:
++      return false;
++   }
++}
++
++static bool can_hoist(struct hoist_state *state, nir_def *def)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(state->can, def);
++   if (entry)
++      return entry->data != NULL;
++
++   bool can = can_hoist_instr(state, nir_def_instr(def));
++   _mesa_hash_table_insert(state->can, def, can ? def : NULL);
++
++   return can;
++}
++
++static nir_def *hoist(struct hoist_state *state, nir_def *def);
++
++static bool hoist_src(nir_src *src, void *state)
++{
++   hoist(state, src->ssa);
++   return true;
++}
++
++static nir_def *hoist(struct hoist_state *state, nir_def *def)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(state->remap, def);
++   if (entry)
++      return entry->data;
++
++   nir_instr *instr = nir_def_instr(def);
++
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic == nir_intrinsic_load_deref &&
++          is_flat_input(nir_src_as_deref(intr->src[0]))) {
++         nir_def *value =
++            flat_output_value(state, nir_src_as_deref(intr->src[0])->var);
++         _mesa_hash_table_insert(state->remap, def, value);
++         return value;
++      }
++   }
++
++   nir_foreach_src(instr, hoist_src, state);
++   nir_instr *clone = nir_instr_clone_deep(state->b.shader, instr, state->remap);
++   nir_builder_instr_insert(&state->b, clone);
++
++   nir_def *value = nir_instr_def(clone);
++   _mesa_hash_table_insert(state->remap, def, value);
++
++   return value;
++}
++
++/** The first location past the varyings of both shaders. */
++static unsigned next_location(nir_shader *producer, nir_shader *consumer)
++{
++   unsigned next = VARYING_SLOT_VAR0;
++
++   nir_foreach_shader_out_variable (var, producer) {
++      if (var->data.location >= VARYING_SLOT_VAR0)
++         next = MAX2(next,
++                     var->data.location + glsl_count_vec4_slots(var->type, false, false));
++   }
++   nir_foreach_shader_in_variable (var, consumer) {
++      if (var->data.location >= VARYING_SLOT_VAR0)
++         next = MAX2(next,
++                     var->data.location + glsl_count_vec4_slots(var->type, false, false));
++   }
++
++   return next;
++}
++
++/**
++ * \brief Hoists the buffer loads of the fragment shader's first block that
++ * depend on flat inputs only.
++ *
++ * \param[in,out] producer Vertex shader.
++ * \param[in,out] consumer Fragment shader.
++ * \return True if the pass made progress.
++ */
++bool pco_nir_hoist_flat_loads(nir_shader *producer, nir_shader *consumer)
++{
++   if (producer->info.stage != MESA_SHADER_VERTEX ||
++       consumer->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   /* What a shader writes could be what the load reads. */
++   if (producer->info.writes_memory || consumer->info.writes_memory)
++      return false;
++
++   nir_function_impl *fs_impl = nir_shader_get_entrypoint(consumer);
++   struct hoist_state state = {
++      .fs = consumer,
++      .vs_impl = nir_shader_get_entrypoint(producer),
++      .remap = _mesa_pointer_hash_table_create(NULL),
++      .can = _mesa_pointer_hash_table_create(NULL),
++   };
++   state.b = nir_builder_at(nir_after_impl(state.vs_impl));
++
++   unsigned location = next_location(producer, consumer);
++   bool progress = false;
++
++   nir_foreach_instr_safe (instr, nir_start_block(fs_impl)) {
++      if (location >= VARYING_SLOT_VAR0 + MAX_VARYINGS)
++         break;
++      if (instr->type != nir_instr_type_intrinsic)
++         continue;
++
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic != nir_intrinsic_load_deref ||
++          !nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_ssbo) ||
++          !can_hoist(&state, &intr->def))
++         continue;
++
++      nir_def *value = hoist(&state, &intr->def);
++
++      const struct glsl_type *type =
++         glsl_vector_type(GLSL_TYPE_UINT, intr->def.num_components);
++      nir_variable *out =
++         nir_variable_create(producer, nir_var_shader_out, type, "hoisted");
++      nir_variable *in =
++         nir_variable_create(consumer, nir_var_shader_in, type, "hoisted");
++      out->data.location = in->data.location = location++;
++      out->data.interpolation = in->data.interpolation = INTERP_MODE_FLAT;
++
++      nir_store_var(&state.b, out, value, nir_component_mask(value->num_components));
++
++      nir_builder b = nir_builder_at(nir_after_instr(instr));
++      nir_def_replace(&intr->def, nir_load_var(&b, in));
++      progress = true;
++   }
++
++   nir_progress(progress, state.vs_impl, nir_metadata_control_flow);
++   nir_progress(progress, fs_impl, nir_metadata_control_flow);
++
++   ralloc_free(state.remap);
++   ralloc_free(state.can);
++
++   return progress;
++}
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -470,6 +470,21 @@
+    return VK_SUCCESS;
+ }
+ 
++/* The compiler may move loads of the fragment shader to the vertex shader, so
++ * that needs the sets of both.
++ */
++static bool pvr_descriptor_set_is_for_stage(
++   const struct pvr_descriptor_set_layout *set_layout,
++   mesa_shader_stage stage)
++{
++   VkShaderStageFlags stages = BITFIELD_BIT(stage);
++
++   if (stage == MESA_SHADER_VERTEX)
++      stages |= VK_SHADER_STAGE_FRAGMENT_BIT;
++
++   return stages & set_layout->stage_flags;
++}
++
+ static VkResult pvr_pds_descriptor_program_create_and_upload(
+    struct pvr_device *const device,
+    const VkAllocationCallbacks *const allocator,
+@@ -500,7 +515,7 @@
+       const pco_range *desc_set_dynamic_range = &desc_set_data->dynamic_range;
+ 
+       /* If the descriptor set isn't for this stage or is unused, skip it. */
+-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
++      if (!pvr_descriptor_set_is_for_stage(set_layout, stage)) {
+          assert(!desc_set_data->used);
+          continue;
+       }
+@@ -2278,7 +2293,7 @@
+          &data->common.desc_sets[desc_set];
+ 
+       /* If the descriptor set isn't for this stage, skip it. */
+-      if (!(BITFIELD_BIT(nir->info.stage) & set_layout->stage_flags))
++      if (!pvr_descriptor_set_is_for_stage(set_layout, nir->info.stage))
+          continue;
+ 
+       desc_set_data->binding_count = set_layout->binding_count;
+@@ -2322,7 +2337,7 @@
+       assert(!(set_layout->size % sizeof(uint32_t)));
+ 
+       /* If the descriptor set isn't for this stage or is unused, skip it. */
+-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
++      if (!pvr_descriptor_set_is_for_stage(set_layout, stage)) {
+          assert(!desc_set_data->used);
+          continue;
+       }
+@@ -2371,7 +2386,7 @@
+          continue;
+ 
+       /* If the descriptor set isn't for this stage or is unused, skip it. */
+-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
++      if (!pvr_descriptor_set_is_for_stage(set_layout, stage)) {
+          assert(!desc_set_data->used);
+          continue;
+       }

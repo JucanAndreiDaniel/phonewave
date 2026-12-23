@@ -1,0 +1,418 @@
+The GE8320 (BVNC 22.87.104.18), in MediaTek's MT6765. Renders with version 1
+of the parameter format, which wants the macrotiles of the whole render, the
+number of region headers and clip blocks of 16. Compute work groups of 256
+invocations, which wgpu needs. No sample mask check, and with it no discard,
+for a single sample with a full mask: it turned off hidden surface removal.
+
+--- a/src/imagination/common/device_info/ge8320.h
++++ b/src/imagination/common/device_info/ge8320.h
+@@ -0,0 +1,120 @@
++/*
++ * Copyright © 2025 Imagination Technologies Ltd.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * The sizes, errata (BRN) and enhancements (ERN) are those the firmware
++ * rogue_22.87.104.18_v1.fw states. It does not state the other values: they are
++ * those of GE8300, the nearest core, and not verified.
++ */
++
++#ifndef GE8320_H
++#define GE8320_H
++
++#include <stdbool.h>
++
++#include "pvr_device_info.h"
++
++#define PVR_DEVICE_IDENT_22_V_104_18 \
++   .device_id = 0x22104018, .series_name = "Rogue", \
++   .public_name = "GE8320", .arch = PVR_DEVICE_ARCH_ROGUE
++
++static const struct pvr_device_features pvr_device_features_22_V_104_18 = {
++   /* From GE8300 */
++   .has_astc = true,
++   .has_common_store_size_in_dwords = true,
++   .has_compute = true,
++   .has_compute_overlap = true,
++   .has_gs_rta_support = true,
++   .has_ipf_creq_pf = true,
++   .has_isp_max_tiles_in_flight = true,
++   .has_isp_samples_per_pixel = true,
++   .has_max_instances_per_pds_task = true,
++   .has_max_multisample = true,
++   .has_max_partitions = true,
++   .has_max_usc_tasks = true,
++   .has_num_clusters = true,
++   .has_num_raster_pipes = true,
++   .has_pbe2_in_xe = true,
++   .has_pbe_filterable_f16 = true,
++   .has_pbe_yuv = true,
++   .has_roguexe = true,
++   .has_simple_internal_parameter_format = true,
++   .has_simple_internal_parameter_format_v1 = true,
++   .has_simple_parameter_format_version = true,
++   .has_slc_cache_line_size_bits = true,
++   .has_tile_size_16x16 = true,
++   .has_tile_size_x = true,
++   .has_tile_size_y = true,
++   .has_tpu_parallel_instances = true,
++   .has_transform_feedback_query_bits = true,
++   .has_unified_store_depth = true,
++   .has_usc_f16sop_u8 = true,
++   .has_usc_itrsmp = true,
++   .has_usc_itrsmp_enhanced = true,
++   .has_usc_itr_parallel_instances = true,
++   .has_usc_min_output_registers_per_pix = true,
++   .has_usc_slots = true,
++   .has_uvs_banks = true,
++   .has_uvs_pba_entries = true,
++   .has_uvs_vtx_entries = true,
++   .has_vdm_cam_size = true,
++
++   /* From the firmware */
++   .common_store_size_in_dwords = 19456U,
++   .isp_max_tiles_in_flight = 7U,
++   .max_partitions = 10U,
++   .num_clusters = 1U,
++   .num_raster_pipes = 1U,
++   .slc_cache_line_size_bits = 512U,
++   .tile_size_x = 16U,
++   .tile_size_y = 16U,
++   .usc_min_output_registers_per_pix = 2U,
++
++   /* From GE8300 */
++   .isp_samples_per_pixel = 1U,
++   .max_instances_per_pds_task = 32U,
++   .max_multisample = 4U,
++   .max_usc_tasks = 104U,
++   .simple_parameter_format_version = 1U,
++   .tpu_parallel_instances = 4U,
++   .transform_feedback_query_bits = 32U,
++   .unified_store_depth = 208U,
++   .usc_itr_parallel_instances = 16U,
++   .usc_slots = 64U,
++   .uvs_banks = 4U,
++   .uvs_pba_entries = 320U,
++   .uvs_vtx_entries = 288U,
++   .vdm_cam_size = 64U,
++
++   /* From GE8300 */
++   .has_s8xe = true,
++};
++
++static const struct pvr_device_enhancements
++   pvr_device_enhancements_22_87_104_18 = {
++      .has_ern35421 = true,
++      .has_ern38748 = true,
++   };
++
++static const struct pvr_device_quirks pvr_device_quirks_22_87_104_18 = {
++   .has_brn49927 = true,
++   .has_brn66011 = true,
++};
++
++static const struct pvr_device_info pvr_device_info_22_87_104_18 = {
++   .ident = {
++      PVR_DEVICE_IDENT_22_V_104_18,
++      .b = 22,
++      .v = 87,
++      .n = 104,
++      .c = 18,
++   },
++   .features = pvr_device_features_22_V_104_18,
++   .enhancements = pvr_device_enhancements_22_87_104_18,
++   .quirks = pvr_device_quirks_22_87_104_18,
++};
++
++#endif /* GE8320_H */
+--- a/src/imagination/common/pvr_device_info.c
++++ b/src/imagination/common/pvr_device_info.c
+@@ -36,6 +36,7 @@
+ #include "device_info/gx6650.h"
+ #include "device_info/ge7800.h"
+ #include "device_info/ge8300.h"
++#include "device_info/ge8320.h"
+ #include "device_info/axe-1-16m.h"
+ #include "device_info/bxe-2-32.h"
+ #include "device_info/bxe-4-32.h"
+@@ -53,6 +54,7 @@
+    &pvr_device_info_15_5_1_64,
+    &pvr_device_info_22_67_54_30,
+    &pvr_device_info_22_68_54_30,
++   &pvr_device_info_22_87_104_18,
+    &pvr_device_info_22_102_54_38,
+    &pvr_device_info_33_15_11_3,
+    &pvr_device_info_36_29_52_182,
+@@ -87,6 +89,7 @@
+       CASE_PACKED_BVNC_DEVICE_INFO(15, 5, 1, 64);
+       CASE_PACKED_BVNC_DEVICE_INFO(22, 67, 54, 30);
+       CASE_PACKED_BVNC_DEVICE_INFO(22, 68, 54, 30);
++      CASE_PACKED_BVNC_DEVICE_INFO(22, 87, 104, 18);
+       CASE_PACKED_BVNC_DEVICE_INFO(22, 102, 54, 38);
+       CASE_PACKED_BVNC_DEVICE_INFO(33, 15, 11, 3);
+       CASE_PACKED_BVNC_DEVICE_INFO(36, 29, 52, 182);
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -105,6 +105,11 @@
+ 
+    uint16_t rasterization_samples;
+ 
++   /** Whether every fragment covers its only sample: one sample, enabled by a
++    * static sample mask, with static alpha to coverage and alpha to one off.
++    */
++   bool single_sample_always_covered;
++
+    pco_range tile_buffers;
+ 
+    pco_range sample_locations;
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1830,7 +1830,8 @@
+ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
+ bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
+-bool pco_nir_lower_sample_mask_out(nir_shader *shader);
++bool pco_nir_lower_sample_mask_out(nir_shader *shader,
++                                   const pco_fs_data *fs);
+ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
+ bool pco_nir_lower_subgroups(nir_shader *shader);
+ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1070,7 +1070,7 @@
+    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+-      if (!internal)
++      if (!internal && !data->fs.single_sample_always_covered)
+          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+ 
+       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+@@ -1082,7 +1082,7 @@
+       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
+       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
+       if (!internal)
+-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
++         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, &data->fs);
+       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -500,12 +500,16 @@
+    return true;
+ }
+ 
+-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
++bool pco_nir_lower_sample_mask_out(nir_shader *shader, const pco_fs_data *fs)
+ {
+    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
+    if (progress)
+       return true;
+ 
++   /* The check would always pass. */
++   if (fs->single_sample_always_covered)
++      return false;
++
+    /* If the sample check isn't present, then add one ourselves. */
+    nir_builder b = nir_builder_at(
+       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader))));
+@@ -515,6 +519,32 @@
+    return true;
+ }
+ 
++static bool can_discard(nir_shader *shader)
++{
++   nir_foreach_function_impl (impl, shader) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_demote:
++            case nir_intrinsic_demote_if:
++            case nir_intrinsic_demote_samples:
++            case nir_intrinsic_terminate:
++            case nir_intrinsic_terminate_if:
++               return true;
++
++            default:
++               break;
++            }
++         }
++      }
++   }
++
++   return false;
++}
++
+ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+ {
+    nir_shader *shader = b->shader;
+@@ -554,7 +584,12 @@
+ 
+    nir_def *undef = nir_undef(b, 1, 32);
+ 
+-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
++   /* Fragments that are never discarded don't need feedback, and without it
++    * the ISP can remove the ones that opaque fragments cover later.
++    */
++   nir_def *discard_cond = NULL;
++   if (!state->fs->single_sample_always_covered || can_discard(shader))
++      discard_cond = nir_is_helper_invocation(b, 1);
+ 
+    /* Drop depth writes and discard cond if early fragment tests. */
+    if (shader->info.fs.early_fragment_tests) {
+@@ -815,7 +850,7 @@
+    /* TODO: instead of doing multiple passes, probably better to just cache all
+     * the stores
+     */
+-   if (!shader->info.internal) {
++   if (!shader->info.internal && !fs->single_sample_always_covered) {
+       progress |= nir_shader_intrinsics_pass(shader,
+                                              lower_alpha_to_one,
+                                              nir_metadata_control_flow,
+--- a/src/imagination/vulkan/pvr_arch_descriptor_set.c
++++ b/src/imagination/vulkan/pvr_arch_descriptor_set.c
+@@ -207,16 +207,6 @@
+       image_view->image_state[is_cube ? PVR_TEXTURE_STATE_STORAGE
+                                       : PVR_TEXTURE_STATE_SAMPLE];
+ 
+-   if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)) {
+-      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
+-      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&storage_image_desc.words[1],
+-                                               &word1);
+-
+-      word1.index_lookup = true;
+-      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_pack(&storage_image_desc.words[1],
+-                                             &word1);
+-   }
+-
+    memcpy(desc_mapping, &storage_image_desc, sizeof(storage_image_desc));
+ }
+ 
+--- a/src/imagination/vulkan/pvr_arch_framebuffer.c
++++ b/src/imagination/vulkan/pvr_arch_framebuffer.c
+@@ -35,24 +35,29 @@
+ {
+    const uint32_t cache_line_size =
+       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
++   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
++   uint32_t clip_x = ROGUE_TA_STATE_TERMINATE0_CLIP_RIGHT_BLOCK_SIZE_IN_PIXELS;
++   uint32_t clip_y = ROGUE_TA_STATE_TERMINATE0_CLIP_BOTTOM_BLOCK_SIZE_IN_PIXELS;
+    uint32_t ppp_state[3];
+    VkResult result;
+ 
++   /* The first version of the simple parameter format clips by tiles. */
++   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
++       PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) ==
++          1) {
++      clip_x = PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 16);
++      clip_y = PVR_GET_FEATURE_VALUE(dev_info, tile_size_y, 16);
++   }
++
+    pvr_csb_pack (&ppp_state[0], TA_STATE_HEADER, header) {
+       header.pres_terminate = true;
+    }
+ 
+    pvr_csb_pack (&ppp_state[1], TA_STATE_TERMINATE0, term0) {
+       term0.clip_right =
+-         DIV_ROUND_UP(
+-            width,
+-            ROGUE_TA_STATE_TERMINATE0_CLIP_RIGHT_BLOCK_SIZE_IN_PIXELS) -
+-         1;
++         DIV_ROUND_UP(width, clip_x) - 1;
+       term0.clip_bottom =
+-         DIV_ROUND_UP(
+-            height,
+-            ROGUE_TA_STATE_TERMINATE0_CLIP_BOTTOM_BLOCK_SIZE_IN_PIXELS) -
+-         1;
++         DIV_ROUND_UP(height, clip_y) - 1;
+    }
+ 
+    pvr_csb_pack (&ppp_state[2], TA_STATE_TERMINATE1, term1) {
+--- a/src/imagination/vulkan/pvr_arch_job_render.c
++++ b/src/imagination/vulkan/pvr_arch_job_render.c
+@@ -126,7 +126,19 @@
+ 
+    rogue_get_num_macrotiles_xy(dev_info, &info->mtiles_x, &info->mtiles_y);
+ 
+-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
++   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
++       PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) ==
++          1) {
++      /* The first version has one macrotile, which spans the render. */
++      info->mtile_x1 = info->num_tiles_x;
++      info->mtile_y1 = info->num_tiles_y;
++      info->mtile_x2 = 0;
++      info->mtile_y2 = 0;
++      info->mtile_x3 = 0;
++      info->mtile_y3 = 0;
++      info->x_tile_max = info->num_tiles_x - 1;
++      info->y_tile_max = info->num_tiles_y - 1;
++   } else if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
+       assert(PVR_GET_FEATURE_VALUE(dev_info,
+                                    simple_parameter_format_version,
+                                    0) == 2);
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -2520,6 +2520,17 @@
+          data->fs.meta_present.color_write_enable = true;
+       }
+ 
++      data->fs.single_sample_always_covered =
++         state->ms && state->ms->rasterization_samples == 1 &&
++         (state->ms->sample_mask & 1) &&
++         !state->ms->alpha_to_coverage_enable &&
++         !state->ms->alpha_to_one_enable &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) &&
++         !BITSET_TEST(state->dynamic,
++                      MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE);
++
+       if (state->ms)
+          nir->info.fs.uses_sample_shading |= state->ms->sample_shading_enable;
+ 
+--- a/src/imagination/vulkan/pvr_formats.c
++++ b/src/imagination/vulkan/pvr_formats.c
+@@ -295,7 +295,8 @@
+          if (!vk_format_is_int(vk_format) &&
+              !vk_format_is_depth_or_stencil(vk_format) &&
+              first_component_size < 32) {
+-            flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG;
++            flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG;
+          }
+ 
+          if (ycbcr_info) {
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -658,7 +658,7 @@
+    const uint32_t max_instances_per_pds_task =
+       PVR_GET_FEATURE_VALUE(dev_info, max_instances_per_pds_task, 32U);
+ 
+-   UNUSED const uint32_t max_compute_work_group_invocations =
++   const uint32_t max_compute_work_group_invocations =
+       (usc_slots * max_instances_per_pds_task >= 512U) ? 512U : 384U;
+ 
+    assert(pdevice->memory.memoryHeapCount == 1);
+@@ -747,10 +747,12 @@
+          [1] = (64U * 1024U) - 1,
+          [2] = (64U * 1024U) - 1,
+       },
+-      .maxComputeWorkGroupInvocations = 128U,
++      /* WebGPU needs 256. */
++      .maxComputeWorkGroupInvocations =
++         MIN2(max_compute_work_group_invocations, 256U),
+       .maxComputeWorkGroupSize = {
+-        [0] = 128U,
+-        [1] = 128U,
++        [0] = MIN2(max_compute_work_group_invocations, 256U),
++        [1] = MIN2(max_compute_work_group_invocations, 256U),
+         [2] = 64U,
+       },
+ 
