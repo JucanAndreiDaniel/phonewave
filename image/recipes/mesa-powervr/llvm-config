@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# What Mesa's build asks llvm-config, for the LLVM the recipe has just built.
+source=@SOURCE@
+build=@BUILD@
+for arg; do
+  case $arg in
+    --version) echo @VERSION@ ;;
+    --shared-mode) echo static ;;
+    --has-rtti) echo YES ;;
+    --assertion-mode) echo OFF ;;
+    --build-mode) echo MinSizeRel ;;
+    --targets-built) echo AArch64 ;;
+    --components)
+      echo all aarch64 asmparser asmprinter bitreader bitwriter core coroutines \
+        engine executionengine instcombine ipo lto mcdisassembler mcjit native \
+        orcjit passes scalaropts transformutils ;;
+    --includedir) echo "$source/include" ;;
+    --cppflags | --cxxflags | --cflags) echo "-I$source/include -I$build/include" ;;
+    --libdir) echo "$build/lib" ;;
+    --ldflags) echo "-L$build/lib" ;;
+    --system-libs) echo "-lm -ldl -lpthread" ;;
+    --libs | --libfiles)
+      echo "-Wl,--start-group $(printf '%s ' "$build"/lib/libLLVM*.a) -Wl,--end-group" ;;
+  esac
+done

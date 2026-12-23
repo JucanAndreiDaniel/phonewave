@@ -1,0 +1,121 @@
+# Mesa for phones with a PowerVR GPU, next to the image's. Build: image/pack mesa-powervr
+#
+# mesa-denial has drivers for Adreno and Mali only, and the PowerVR driver of
+# Mesa cannot run Denial yet: this one renders on the CPU with llvmpipe. It is
+# for the tail of the phones that need it (tail-packages) and must fit a boot
+# partition of 64 MiB, so it links an LLVM of its own with the code generator
+# for these phones only: 12 MiB packed, where Arch's libLLVM alone is 170.
+#
+# Everything is in /usr/lib/mesa-powervr. A drop-in of denial.service points
+# Denial and what it starts there; the image's Mesa stays as it is.
+pkgname=mesa-powervr
+# The commit of mesa-denial, whose archive makepkg then has already.
+_commit=98a55f454dff645be1c88284634126a2c17fd416
+_llvm=23.1.8
+pkgver=27.0.0_devel.20261103.${_commit:0:8}
+pkgrel=1
+pkgdesc="Mesa that renders on the CPU, for phones with a PowerVR GPU"
+url="https://www.mesa3d.org/"
+arch=(aarch64)
+license=("MIT AND BSD-3-Clause AND SGI-B-2.0 AND Apache-2.0 WITH LLVM-exception")
+options=(!strip !debug !lto)
+depends=(expat glibc libdrm libgcc libglvnd libstdc++ libx11 libxcb libxext
+         libxshmfence libxxf86vm wayland xcb-util-keysyms zlib zstd)
+source=("mesa-$_commit.tar.gz::https://gitlab.freedesktop.org/mesa/mesa/-/archive/$_commit/mesa-$_commit.tar.gz"
+        "https://github.com/llvm/llvm-project/releases/download/llvmorg-$_llvm/llvm-project-$_llvm.src.tar.xz"
+        denial.conf
+        llvm-config)
+noextract=("llvm-project-$_llvm.src.tar.xz")
+sha256sums=('8680872b4069a664f222b95063b16aa58923933a50aef7273a074913a52d1c26'
+            '3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433'
+            '4885afcfcfefdc651c75d1e3fcfd1ba05a62f6b50decce8415cedb9a5320c6c8'
+            '013b7ea72a9b8fb4119503acfd28fab5ceb217d4cabc0b63b8b6cd93a9e05359')
+. "$startdir/../../cross.sh"
+
+prepare() {
+  # Only LLVM itself of the whole project.
+  bsdtar -xf "llvm-project-$_llvm.src.tar.xz" \
+    "llvm-project-$_llvm.src/"{llvm,cmake,third-party,libc}
+  mkdir -p pkgconfig
+  sed 's|^pkgdatadir=.*|pkgdatadir=/usr/share/wayland-protocols|' \
+    /usr/share/pkgconfig/wayland-protocols.pc > pkgconfig/wayland-protocols.pc
+  # Meson asks llvm-config, which would run on the phone: this one answers here.
+  sed "s|@VERSION@|$_llvm|; s|@SOURCE@|$srcdir/llvm-project-$_llvm.src/llvm|; s|@BUILD@|$srcdir/llvm|" \
+    llvm-config > llvm-config-cross
+  chmod +x llvm-config-cross
+  cat > cross.ini <<EOF
+[binaries]
+c = 'aarch64-linux-gnu-gcc'
+cpp = 'aarch64-linux-gnu-g++'
+ar = 'aarch64-linux-gnu-ar'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+llvm-config = '$srcdir/llvm-config-cross'
+
+[built-in options]
+c_args = ['--sysroot=$sysroot', '-ffunction-sections', '-fdata-sections']
+cpp_args = ['--sysroot=$sysroot', '-ffunction-sections', '-fdata-sections']
+c_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib', '-Wl,--gc-sections']
+cpp_link_args = ['--sysroot=$sysroot', '-B$sysroot/usr/lib', '-Wl,-rpath-link,$sysroot/usr/lib', '-Wl,--gc-sections']
+
+[properties]
+sys_root = '$sysroot'
+pkg_config_libdir = ['$srcdir/pkgconfig', '$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOF
+}
+
+build() {
+  local flags="--sysroot=$sysroot -ffunction-sections -fdata-sections"
+  local jobs=$(($(nproc) - 2))
+  unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CFLAGS CXXFLAGS LDFLAGS
+  export PKG_CONFIG_FDO_SYSROOT_RULES=1
+
+  cmake -G Ninja -S "llvm-project-$_llvm.src/llvm" -B llvm \
+    -D CMAKE_BUILD_TYPE=MinSizeRel \
+    -D CMAKE_SYSTEM_NAME=Linux -D CMAKE_SYSTEM_PROCESSOR=aarch64 \
+    -D CMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+    -D CMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+    -D CMAKE_C_FLAGS="$flags" -D CMAKE_CXX_FLAGS="$flags" \
+    -D CMAKE_EXE_LINKER_FLAGS="--sysroot=$sysroot -B$sysroot/usr/lib" \
+    -D LLVM_TARGET_ARCH=AArch64 -D LLVM_TARGETS_TO_BUILD=AArch64 \
+    -D LLVM_HOST_TRIPLE=aarch64-unknown-linux-gnu \
+    -D LLVM_DEFAULT_TARGET_TRIPLE=aarch64-unknown-linux-gnu \
+    -D LLVM_ENABLE_ZLIB=OFF -D LLVM_ENABLE_ZSTD=OFF -D LLVM_ENABLE_LIBXML2=OFF \
+    -D LLVM_ENABLE_LIBEDIT=OFF -D LLVM_ENABLE_RTTI=ON \
+    -D LLVM_ENABLE_UNWIND_TABLES=OFF -D LLVM_INCLUDE_TESTS=OFF \
+    -D LLVM_INCLUDE_EXAMPLES=OFF -D LLVM_INCLUDE_BENCHMARKS=OFF \
+    -D LLVM_INCLUDE_DOCS=OFF -D LLVM_BUILD_TOOLS=OFF -D LLVM_BUILD_UTILS=OFF
+  ninja -j "$jobs" -C llvm LLVM{MCJIT,OrcJIT,Interpreter,ExecutionEngine,Passes,Coroutines,LTO,BitWriter,ipo,InstCombine} \
+    LLVMAArch64{CodeGen,AsmParser,Disassembler,Desc,Info}
+
+  meson setup "mesa-$_commit" build --cross-file cross.ini \
+    --prefix /usr/lib/mesa-powervr --libdir . \
+    --buildtype plain --optimization s --wrap-mode nofallback \
+    -D b_ndebug=true -D platforms=wayland,x11 \
+    -D gallium-drivers=llvmpipe,zink -D vulkan-drivers= \
+    -D llvm=enabled -D shared-llvm=disabled -D glvnd=enabled -D glx=dri \
+    -D android-libbacktrace=disabled -D gallium-mediafoundation=disabled \
+    -D gallium-rusticl=false -D gallium-va=disabled -D gles1=disabled \
+    -D html-docs=disabled -D libunwind=disabled -D lmsensors=disabled \
+    -D microsoft-clc=disabled -D teflon=false -D valgrind=disabled \
+    -D video-codecs=
+  meson compile -C build -j "$jobs"
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir" --no-rebuild
+  rm -rf "$pkgdir/usr/lib/mesa-powervr/"{include,pkgconfig}
+  find "$pkgdir" -name '*.so*' -type f \
+    -exec aarch64-linux-gnu-strip --strip-unneeded {} +
+  install -Dm644 denial.conf \
+    "$pkgdir/usr/lib/systemd/system/denial.service.d/50-mesa-powervr.conf"
+  install -Dm644 "mesa-$_commit/docs/license.rst" -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 "llvm-project-$_llvm.src/llvm/LICENSE.TXT" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE.LLVM"
+}
