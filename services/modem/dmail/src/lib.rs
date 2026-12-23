@@ -24,5 +24,6 @@ pub mod resolved;
 pub mod sim;
 pub mod sit;
 pub mod sms;
+pub mod speech;
 pub mod voice;
 pub mod xtra;

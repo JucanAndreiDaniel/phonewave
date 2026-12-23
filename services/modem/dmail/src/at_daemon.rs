@@ -22,6 +22,7 @@ use crate::config::{self, AtConfig};
 use crate::daemon::Daemon;
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::sms::pdu;
+use crate::speech::Speech;
 use crate::{apn, resolved};
 
 const MODEM_READY_WAIT: Duration = Duration::from_secs(30);
@@ -838,6 +839,7 @@ struct AtLife {
     imsi: Option<String>,
     rat_configured: bool,
     slot: SlotState,
+    speech: Speech,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -1005,6 +1007,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         imsi: None,
         rat_configured: false,
         slot: SlotState::default(),
+        speech: Speech::open(),
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1080,6 +1083,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             }
             Ev::Tick => {
                 st.refresh_modem(d).await;
+                st.speech.listen();
                 poll_at = Instant::now() + POLL_INTERVAL;
                 if let Some(at_t) = st.retry_at
                     && Instant::now() >= at_t
@@ -1800,6 +1804,10 @@ impl AtLife {
         }
 
         self.calls = kept;
+        // A call that rings here has none yet; one that rings there brings
+        // the other side's tone.
+        self.speech
+            .set(self.calls.iter().any(|t| !t.incoming || t.connected != 0));
         d.bus
             .publish_calls(self.calls.iter().map(to_bus_call).collect());
 
