@@ -1,0 +1,181 @@
+Fix what a review of the compiler found.
+
+- The negate and absolute modifiers of floats were folded into operations of
+  integers, which have others: floatBitsToUint(-x) * y was wrong.
+- A wide load that is stored more than once crashed.
+- Reads of workgroup memory could be paired with an operation before a write to
+  the same place (see 0011).
+- The result of a repeated operation could be put on its own source, if they are
+  parts of vectors.
+- Don't read through an index register later: it can have another value.
+
+Generated-by: LLM
+
+--- a/src/imagination/pco/pco_ra.c
++++ b/src/imagination/pco/pco_ra.c
+@@ -195,12 +195,29 @@ static bool preproc_vecs(pco_func *func)
+                      .rpt = pco_ref_get_chans(var));
+             *use->ref = dest;
+          } else {
+-            assert(use->instr->op == PCO_OP_VEC && producer->op == PCO_OP_VEC);
++            assert(use->instr->op == PCO_OP_VEC);
+ 
++            /* The parts of what a vector was made of, or else (a wide load) new
++             * references to them.
++             */
++            const unsigned num_parts = producer->op == PCO_OP_VEC
++                                          ? producer->num_srcs
++                                          : pco_ref_get_chans(var);
++            pco_ref *parts = ralloc_array(mem_ctx, pco_ref, num_parts);
++            for (unsigned t = 0; t < num_parts; ++t) {
++               if (producer->op == PCO_OP_VEC) {
++                  parts[t] = producer->src[t];
++                  continue;
++               }
++
++               parts[t] = pco_ref_new_ssa(func, pco_ref_get_bits(var), 1);
++               pco_comp(&b, parts[t], var, pco_ref_val16(t));
++            }
++
++            pco_instr *old_instr = use->instr;
++            const unsigned old_idx = use->ref - old_instr->src;
+             pco_instr *instr =
+-               pco_instr_create(func,
+-                                1,
+-                                use->instr->num_srcs + producer->num_srcs - 1);
++               pco_instr_create(func, 1, old_instr->num_srcs + num_parts - 1);
+             instr->op = PCO_OP_VEC;
+ 
+             instr->dest[0] = use->instr->dest[0];
+@@ -210,15 +227,32 @@ static bool preproc_vecs(pco_func *func)
+                if (&use->instr->src[s] != use->ref) {
+                   instr->src[num_srcs++] = use->instr->src[s];
+                } else {
+-                  for (unsigned t = 0; t < producer->num_srcs; ++t)
+-                     instr->src[num_srcs++] = producer->src[t];
++                  for (unsigned t = 0; t < num_parts; ++t)
++                     instr->src[num_srcs++] = parts[t];
+                }
+             }
+ 
+             pco_instr_set_exec_cnd(instr, pco_instr_get_exec_cnd(use->instr));
+             pco_builder_insert_instr(&b, instr);
+ 
+-            pco_instr_delete(use->instr);
++            /* The new instruction takes the place of the old one everywhere. */
++            hash_table_u64_foreach (elem_uses, entry) {
++               util_dynarray_foreach ((struct util_dynarray *)entry.data,
++                                      pco_use,
++                                      other) {
++                  if (other->instr != old_instr || other == use)
++                     continue;
++
++                  unsigned idx = other->ref - old_instr->src;
++                  if (idx > old_idx)
++                     idx += num_parts - 1;
++
++                  other->instr = instr;
++                  other->ref = &instr->src[idx];
++               }
++            }
++
++            pco_instr_delete(old_instr);
+             needs_reindex = true;
+          }
+          progress = true;
+@@ -820,8 +854,17 @@ static bool pco_ra_func(pco_func *func,
+          continue;
+ 
+       pco_foreach_instr_dest_ssa (pdest, instr) {
++         struct vec_override *dest_override =
++            _mesa_hash_table_u64_search(overrides, pdest->val);
++         unsigned dest = dest_override ? dest_override->ref.val : pdest->val;
++
+          pco_foreach_instr_src_ssa (psrc, instr) {
+-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
++            struct vec_override *src_override =
++               _mesa_hash_table_u64_search(overrides, psrc->val);
++            unsigned src = src_override ? src_override->ref.val : psrc->val;
++
++            if (dest != src)
++               ra_add_node_interference(ra_graph, dest, src);
+          }
+       }
+    }
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -356,6 +356,37 @@ static inline bool pco_opt_back_prop(pco
+ }
+ 
+ /**
++ * \brief Whether the negate and absolute modifiers of an instruction are those
++ * of integers.
++ */
++static inline bool instr_has_int_src_mods(const pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_ADD64_32:
++   case PCO_OP_IMADD64:
++   case PCO_OP_IMADD32:
++   case PCO_OP_IADD32:
++   case PCO_OP_IMUL32:
++   case PCO_OP_IADD32_ATOMIC:
++   case PCO_OP_XCHG_ATOMIC:
++   case PCO_OP_CMPXCHG_ATOMIC:
++   case PCO_OP_MIN_ATOMIC:
++   case PCO_OP_MAX_ATOMIC:
++   case PCO_OP_LOGICAL_ATOMIC:
++      return true;
++
++   case PCO_OP_BCMP:
++   case PCO_OP_CSEL:
++   case PCO_OP_MIN:
++   case PCO_OP_MAX:
++      return pco_instr_get_tst_type_main(instr) != PCO_TST_TYPE_MAIN_F32;
++
++   default:
++      return false;
++   }
++}
++
++/**
+  * \brief Checks if a source can be forward-propagated.
+  *
+  * \param[in] to_instr Instruction being forward-propagated to.
+@@ -374,6 +405,14 @@ static inline bool can_fwd_prop_src(cons
+    if (pco_ref_get_chans(*from) != pco_ref_get_chans(*to))
+       return false;
+ 
++   /* The index register can have another value by then. */
++   if (pco_ref_is_idx_reg(*from))
++      return false;
++
++   /* Moves have the modifiers of floats. */
++   if ((from->neg || from->abs) && instr_has_int_src_mods(to_instr))
++      return false;
++
+    /* See if the modifiers can be propagated. */
+    unsigned to_src_index = to - to_instr->src;
+    if (pco_ref_has_mods_set(*from)) {
+--- a/src/imagination/pco/pco_pair.c
++++ b/src/imagination/pco/pco_pair.c
+@@ -153,6 +153,19 @@ static bool refs_conflict(pco_ref ref0,
+    if (pco_ref_is_vreg(ref0) && pco_ref_is_vreg(ref1))
+       return ref0.val == ref1.val;
+ 
++   /* Shared memory of a workgroup is in registers too. */
++   if (pco_ref_is_idx_reg(ref0) || pco_ref_is_idx_reg(ref1))
++      return true;
++
++   if (pco_ref_is_reg(ref0) && pco_ref_is_reg(ref1) &&
++       pco_ref_get_reg_class(ref0) == pco_ref_get_reg_class(ref1)) {
++      const unsigned start0 = pco_ref_get_reg_index(ref0);
++      const unsigned start1 = pco_ref_get_reg_index(ref1);
++
++      return start0 < start1 + pco_ref_get_chans(ref1) &&
++             start1 < start0 + pco_ref_get_chans(ref0);
++   }
++
+    return false;
+ }
+ 

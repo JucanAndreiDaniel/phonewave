@@ -1,0 +1,226 @@
+Load constants once for each draw instead of for each pixel.
+
+Constants the hardware has no register for took an instruction at each use. Put
+the most used 32 into shared registers with the preamble. The 108 fragment
+shaders of Denial and its apps: 15043 -> 14310 groups.
+
+Generated-by: LLM
+
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1207,6 +1207,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+          NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
+          pco_nir_opt(ctx, nir, data, true);
+       }
++
++      NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
++      NIR_PASS(_, nir, pco_nir_lower_shared_consts, data);
+    }
+ 
+    if (pco_should_print_nir(nir)) {
+--- a/src/imagination/pco/pco_nir_preamble.c
++++ b/src/imagination/pco/pco_nir_preamble.c
+@@ -312,6 +312,177 @@ bool pco_nir_lower_shared_lods(nir_shade
+ }
+ 
+ /* Registers have 32 bits, bools have one. */
++/* Number of different constants in a shader that get a register. */
++#define MAX_SHARED_CONSTS 32u
++
++/* Fewer uses than this are not worth a preamble. */
++#define MIN_SHARED_CONST_USES 4u
++
++struct shared_const {
++   uint32_t value;
++   unsigned uses;
++};
++
++static int compare_shared_consts(const void *lhs, const void *rhs)
++{
++   const struct shared_const *l = lhs;
++   const struct shared_const *r = rhs;
++
++   if (l->uses != r->uses)
++      return l->uses > r->uses ? -1 : 1;
++
++   return l->value < r->value ? -1 : l->value > r->value;
++}
++
++/* Operations that take any register: others want to see the constant. */
++static bool alu_can_use_shared_const(const nir_alu_instr *alu)
++{
++   switch (alu->op) {
++   case nir_op_fadd:
++   case nir_op_fsub:
++   case nir_op_fmul:
++   case nir_op_ffma:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_flt:
++   case nir_op_fge:
++   case nir_op_feq:
++   case nir_op_fneu:
++   case nir_op_bcsel:
++   case nir_op_iadd:
++   case nir_op_imul:
++   case nir_op_iand:
++   case nir_op_ior:
++   case nir_op_ixor:
++   case nir_op_ieq:
++   case nir_op_ine:
++   case nir_op_ilt:
++   case nir_op_ige:
++   case nir_op_ult:
++   case nir_op_uge:
++      return true;
++
++   default:
++      return false;
++   }
++}
++
++static bool is_shared_const_use(nir_instr *instr, nir_src *src)
++{
++   if (instr->type != nir_instr_type_alu ||
++       !alu_can_use_shared_const(nir_instr_as_alu(instr))) {
++      return false;
++   }
++
++   nir_load_const_instr *load = nir_src_as_load_const(*src);
++
++   return load && load->def.num_components == 1 && load->def.bit_size == 32 &&
++          !pco_has_const_reg(load->value[0].u32);
++}
++
++/**
++ * \brief Puts constants the hardware has no register for into shared registers.
++ *
++ * Each use of one takes an instruction otherwise, for each pixel. To be run
++ * after the preamble is generated and all constants are folded.
++ */
++bool pco_nir_lower_shared_consts(nir_shader *shader, pco_data *data)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
++   const unsigned base = data->common.preamble.count;
++   struct shared_const *consts = NULL;
++   unsigned max_count = 0;
++   unsigned count = 0;
++   unsigned uses = 0;
++
++   nir_foreach_block (block, impl) {
++      nir_foreach_instr (instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
++            if (!is_shared_const_use(instr, &alu->src[s].src))
++               continue;
++
++            const uint32_t value = nir_src_as_uint(alu->src[s].src);
++            unsigned c = 0;
++            while (c < count && consts[c].value != value)
++               ++c;
++
++            if (c == count) {
++               if (count == max_count) {
++                  max_count = MAX2(16u, max_count * 2u);
++                  consts =
++                     reralloc(shader, consts, struct shared_const, max_count);
++               }
++
++               consts[count++] = (struct shared_const){ .value = value };
++            }
++
++            ++consts[c].uses;
++         }
++      }
++   }
++
++   if (count > 0)
++      qsort(consts, count, sizeof(*consts), compare_shared_consts);
++
++   count = MIN2(count, MAX_SHARED_CONSTS);
++   if (data->common.shareds + base + count > PREAMBLE_SHAREDS_LIMIT)
++      count = 0;
++
++   for (unsigned c = 0; c < count; ++c)
++      uses += consts[c].uses;
++
++   if (!count ||
++       (!data->common.uses.preamble && uses < MIN_SHARED_CONST_USES)) {
++      ralloc_free(consts);
++      return false;
++   }
++
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block (block, impl) {
++      nir_foreach_instr (instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
++            if (!is_shared_const_use(instr, &alu->src[s].src))
++               continue;
++
++            const uint32_t value = nir_src_as_uint(alu->src[s].src);
++            unsigned c = 0;
++            while (c < count && consts[c].value != value)
++               ++c;
++
++            if (c == count)
++               continue;
++
++            b.cursor = nir_before_instr(instr);
++            nir_src_rewrite(&alu->src[s].src,
++                            nir_load_preamble(&b, 1, 32, .base = base + c));
++         }
++      }
++   }
++   nir_progress(true, impl, nir_metadata_control_flow);
++
++   nir_function_impl *preamble = nir_shader_get_preamble(shader);
++   b = nir_builder_at(nir_after_impl(preamble));
++   for (unsigned c = 0; c < count; ++c) {
++      nir_store_preamble(&b,
++                         nir_imm_int(&b, consts[c].value),
++                         .base = base + c);
++   }
++
++   data->common.preamble.count += count;
++   data->common.uses.preamble = true;
++   ralloc_free(consts);
++
++   return nir_progress(true, preamble, nir_metadata_control_flow);
++}
++
+ static bool lower_bool_preamble(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 UNUSED void *cb_data)
+--- a/src/imagination/pco/pco_const_imms.c
++++ b/src/imagination/pco/pco_const_imms.c
+@@ -163,6 +163,12 @@ inline static const struct const_reg_def
+                   constreg_cmp);
+ }
+ 
++/** \brief Whether the hardware has a constant register for a value. */
++bool pco_has_const_reg(uint32_t imm)
++{
++   return constreg_lookup(imm) != NULL;
++}
++
+ /**
+  * \brief Converts immediates into constant register lookups where possible.
+  *
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1846,6 +1846,8 @@ bool pco_nir_lower_vk(nir_shader *shader
+ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
+ bool pco_nir_opt_zero_shared(nir_shader *shader);
+ bool pco_nir_lower_shared_lods(nir_shader *shader, pco_data *data);
++bool pco_nir_lower_shared_consts(nir_shader *shader, pco_data *data);
++bool pco_has_const_reg(uint32_t imm);
+ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_point_size(nir_shader *shader);
+ bool pco_nir_point_size_xfb(nir_shader *shader);

@@ -1,0 +1,788 @@
+Fix what a review of the driver found.
+
+State:
+- Emit the state again after vkCmdSet*() of the stencil test, cull mode, front
+  face, topology, sample mask, alpha to coverage, alpha to one, rasterizer
+  discard and the enable of the depth bias.
+- Find the scissor again after the state was reset.
+- Use the right attribute program when firstInstance goes back to 0, and update
+  gl_BaseVertex.
+- Draw nothing for 0 vertices or instances. Round viewports outwards.
+- Store the stencil if only the depth fail operation writes it.
+
+Renders:
+- Forget a dynamic render at its end: a render pass after it used its setup.
+- A barrier from all graphics stages to the fragment shader within a render
+  doesn't end the render, which threw away what was drawn.
+- Depth attachments have the address of their mip level, and dynamic renders the
+  size of it.
+- Only clears need the tiles without geometry, not loads.
+- The barrier after a copy of query results is not replaced by the next one.
+- The fragment shader's reads of buffers can be in the vertex shader (see
+  0002): the geometry waits for the same writes.
+- Null descriptors for sampled images.
+
+Memory:
+- The cache of render states (see 0010) keeps no scratch buffers but the
+  current one.
+- When an allocation fails, empty the caches and try again.
+- A render that fails to begin leaves the tile buffers, which all renders use,
+  and frees its own state once.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -1793,6 +1793,10 @@ static VkResult pvr_sub_cmd_gfx_job_init
+       job->process_empty_tiles = render_pass_info->process_empty_tiles;
+    }
+ 
++   /* What the next part of the render loads, for all of the tiles. */
++   if (sub_cmd->barrier_store)
++      job->process_empty_tiles = true;
++
+    if (!hw_render->requires_frag_pr) {
+       memcpy(job->pr_pbe_reg_words,
+              job->pbe_reg_words,
+@@ -1848,7 +1852,9 @@ static VkResult pvr_sub_cmd_gfx_job_init
+          bool d_load = false, s_load = false;
+ 
+          job->ds.iview = ds_iview;
+-         job->ds.addr = ds_image->dev_addr;
++         job->ds.addr = PVR_DEV_ADDR_OFFSET(
++            ds_image->dev_addr,
++            ds_plane->mip_levels[ds_iview->vk.base_mip_level].offset);
+ 
+          job->ds.stride =
+             pvr_stride_from_pitch(level_pitch, ds_iview->vk.format);
+@@ -2870,6 +2876,17 @@ VkResult pvr_arch_cmd_buffer_start_sub_c
+                state->render_pass_info.hw_render->multiview_enabled;
+             sub_cmd->gfx.hw_render_idx = 0;
+             sub_cmd->gfx.dr_info = state->render_pass_info.dr_info;
++
++            /* The newest part of a render that was split owns it. */
++            list_for_each_entry (struct pvr_sub_cmd,
++                                 prev,
++                                 &cmd_buffer->sub_cmds,
++                                 link) {
++               if (prev->type == PVR_SUB_CMD_TYPE_GRAPHICS && prev->owned &&
++                   prev->gfx.dr_info == sub_cmd->gfx.dr_info) {
++                  prev->gfx.dr_info = NULL;
++               }
++            }
+          } else {
+             sub_cmd->gfx.hw_render_idx =
+                state->render_pass_info.current_hw_subpass;
+@@ -3614,14 +3631,17 @@ pvr_perform_start_of_render_clears(struc
+ 
+    info->enable_bg_tag = !!hw_render->color_init_count;
+ 
+-   /* If we're not using index list for all clears/loads then we need to run
+-    * the background object on empty tiles.
++   /* Empty tiles need the background object for the clears that are not done
++    * with an index list. What an attachment is loaded with is there already.
+     */
+-   if (hw_render->color_init_count &&
+-       index_list_clear_mask != ((1u << hw_render->color_init_count) - 1u)) {
+-      info->process_empty_tiles = true;
+-   } else {
+-      info->process_empty_tiles = false;
++   info->process_empty_tiles = false;
++   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
++      if (!(index_list_clear_mask & BITFIELD_BIT(i)) &&
++          (hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
++           hw_render->multiview_enabled)) {
++         info->process_empty_tiles = true;
++         break;
++      }
+    }
+ 
+    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
+@@ -4309,9 +4329,9 @@ static VkResult pvr_dynamic_rendering_ou
+ 
+       state->render_pass_info.attachments[cur_attach_idx] = iview;
+       state->render_pass_info.rstate->height =
+-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
++         MIN2(state->render_pass_info.rstate->height, iview->vk.extent.height);
+       state->render_pass_info.rstate->width =
+-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
++         MIN2(state->render_pass_info.rstate->width, iview->vk.extent.width);
+ 
+       mrt_attachment_map[i] = mrt_count;
+       attachment_formats[mrt_count++] = iview->vk.view_format;
+@@ -4782,9 +4802,9 @@ pvr_dynamic_render_info_create(struct pv
+ 
+       state->render_pass_info.attachments[attach_idx] = iview;
+       state->render_pass_info.rstate->height =
+-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
++         MIN2(state->render_pass_info.rstate->height, iview->vk.extent.height);
+       state->render_pass_info.rstate->width =
+-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
++         MIN2(state->render_pass_info.rstate->width, iview->vk.extent.width);
+ 
+       dr_info->hw_render.ds_attach_idx = attach_idx;
+       dr_info->hw_render.depth_init = ds_attach->load_op;
+@@ -4975,7 +4995,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkC
+          dr_info->hw_render.tile_buffers_count);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd_buffer->vk, result);
+-         goto err_destroy_dynamic_render_info;
++         goto err_cleanup_render_state;
+       }
+    }
+ 
+@@ -5010,7 +5030,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkC
+                                         &dr_info->hw_render);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd_buffer->vk, result);
+-      goto err_cleanup_tile_buffers;
++      goto err_cleanup_render_state;
+    }
+ 
+    result =
+@@ -5029,8 +5049,9 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkC
+                                         &cmd_buffer->vk.pool->alloc,
+                                         &dr_info->hw_render.load_op_state);
+    if (result != VK_SUCCESS) {
++      /* The sub command owns the render by now. */
+       vk_command_buffer_set_error(&cmd_buffer->vk, result);
+-      goto err_cleanup_render_state;
++      return;
+    }
+ 
+    pvr_perform_start_of_render_clears(cmd_buffer, resume);
+@@ -5038,13 +5059,11 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkC
+    return;
+ 
+ err_cleanup_render_state:
++   /* The tile buffers stay, other renders use them. */
+    pvr_rstate_entry_remove(device, state->render_pass_info.rstate);
+-
+-err_cleanup_tile_buffers:
+-   pvr_device_free_tile_buffer_state(device);
+-
+-err_destroy_dynamic_render_info:
+    pvr_dynamic_render_info_destroy(device, cmd_buffer, dr_info);
++   state->render_pass_info.rstate = NULL;
++   state->render_pass_info.dr_info = NULL;
+ }
+ 
+ static VkResult
+@@ -5077,9 +5096,11 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCom
+    }
+ 
+ exit_teardown_render:
+-   state->render_pass_info.dynamic_render = false;
+    pvr_cmd_buffer_clear_values_free(cmd_buffer);
+    pvr_cmd_buffer_attachments_free(cmd_buffer);
++
++   /* A render pass that follows must not find anything of it. */
++   memset(&state->render_pass_info, 0, sizeof(state->render_pass_info));
+ }
+ 
+ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
+@@ -6764,17 +6785,23 @@ pvr_update_draw_state(struct pvr_cmd_buf
+     * draw's base_instance was 0) then we switch to the BASE_INSTANCE attrib
+     * program.
+     *
+-    * If base_instance changes then we only need to update the data section.
++    * If base_instance changes then we only need to update the data section, and
++    * for base_vertex if the shader reads it.
+     *
+     * The only draw call state that doesn't really matter is the start vertex
+     * as that is handled properly in the VDM state in all cases.
+     */
+    if ((state->draw_state.draw_indexed != draw_state->draw_indexed) ||
+        (state->draw_state.draw_indirect != draw_state->draw_indirect) ||
+-       (state->draw_state.base_instance == 0 &&
+-        draw_state->base_instance != 0)) {
++       (state->draw_state.base_instance == 0) !=
++          (draw_state->base_instance == 0)) {
+       state->dirty.draw_variant = true;
+-   } else if (state->draw_state.base_instance != draw_state->base_instance) {
++   } else if (state->draw_state.base_instance != draw_state->base_instance ||
++              (state->draw_state.base_vertex != draw_state->base_vertex &&
++               state->gfx_pipeline &&
++               state->gfx_pipeline->vs_data.common
++                     .sys_vals[SYSTEM_VALUE_BASE_VERTEX]
++                     .count > 0)) {
+       state->dirty.draw_base_instance = true;
+    }
+ 
+@@ -7295,15 +7322,17 @@ static void pvr_get_viewport_scissor_ove
+       return;
+    }
+ 
+-   viewport_rect.x0 = (int32_t)viewport->x;
+-   viewport_rect.x1 = (int32_t)viewport->x + (int32_t)viewport->width;
++   viewport_rect.x0 = (int32_t)floorf(viewport->x);
++   viewport_rect.x1 = (int32_t)ceilf(viewport->x + viewport->width);
+ 
+    /* TODO: Is there a mathematical way of doing all this and then clamp at
+     * the end?
+     */
+    /* We flip the y0 and y1 when height is negative. */
+-   viewport_rect.y0 = (int32_t)viewport->y + MIN2(0, (int32_t)viewport->height);
+-   viewport_rect.y1 = (int32_t)viewport->y + MAX2(0, (int32_t)viewport->height);
++   viewport_rect.y0 =
++      (int32_t)floorf(viewport->y + MIN2(0.0f, viewport->height));
++   viewport_rect.y1 =
++      (int32_t)ceilf(viewport->y + MAX2(0.0f, viewport->height));
+ 
+    if (scissor_rect.x1 <= viewport_rect.x0 ||
+        scissor_rect.y1 <= viewport_rect.y0 ||
+@@ -7348,6 +7377,9 @@ pvr_setup_isp_depth_bias_scissor_state(s
+    if (ispctl->dbenable &&
+        (BITSET_TEST(dynamic_state->dirty,
+                     MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) ||
++        BITSET_TEST(dynamic_state->dirty,
++                    MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) ||
++        cmd_buffer->state.dirty.gfx_pipeline_binding ||
+         cmd_buffer->depth_bias_array.size == 0)) {
+       struct pvr_depth_bias_state depth_bias = {
+          .constant_factor = pvr_calculate_final_depth_bias_contant_factor(
+@@ -7410,6 +7442,18 @@ pvr_setup_isp_depth_bias_scissor_state(s
+       if (cmd_buffer->scissor_array.size &&
+           cmd_buffer->scissor_words.w0 == scissor_words.w0 &&
+           cmd_buffer->scissor_words.w1 == scissor_words.w1) {
++         /* The newest one. The index is gone after a reset of the state. */
++         const uint16_t scissor_index =
++            util_dynarray_num_elements(&cmd_buffer->scissor_array,
++                                       struct pvr_scissor_words) -
++            1;
++
++         if (ppp_state->depthbias_scissor_indices.scissor_index !=
++             scissor_index) {
++            ppp_state->depthbias_scissor_indices.scissor_index = scissor_index;
++            header->pres_ispctl_dbsc = true;
++         }
++
+          return;
+       }
+ 
+@@ -7821,6 +7865,11 @@ static void pvr_setup_viewport(struct pv
+       return;
+    }
+ 
++   if (BITSET_TEST(dynamic_state->dirty,
++                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE)) {
++      header->pres_viewport = true;
++   }
++
+    for (uint32_t i = 0; i < ppp_state->viewport_count; i++) {
+       VkViewport *viewport = &dynamic_state->vp.viewports[i];
+       uint32_t x_scale = fui(viewport->width * 0.5f);
+@@ -8338,12 +8387,16 @@ static inline bool pvr_ppp_dynamic_state
+    return BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
++          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_DS_STENCIL_OP) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) ||
+           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH) ||
++          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_CULL_MODE) ||
++          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
++          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+           BITSET_TEST(dynamic_dirty,
+                       MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) ||
+           BITSET_TEST(dynamic_dirty,
+@@ -8407,16 +8460,17 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_
+    if (!pvr_ppp_state_update_required(cmd_buffer))
+       return VK_SUCCESS;
+ 
+-   if (state->dirty.gfx_pipeline_binding) {
++   if (state->dirty.gfx_pipeline_binding)
++      pvr_setup_output_select(cmd_buffer);
++
++   if (state->dirty.gfx_pipeline_binding ||
++       pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
++          dynamic_state->dirty) ||
++       state->dirty.isp_userpass || state->dirty.vis_test) {
+       struct ROGUE_TA_STATE_ISPA ispa;
+ 
+-      pvr_setup_output_select(cmd_buffer);
+       pvr_setup_isp_faces_and_control(cmd_buffer, &ispa);
+       pvr_setup_triangle_merging_flag(cmd_buffer, &ispa);
+-   } else if (pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
+-                 dynamic_state->dirty) ||
+-              state->dirty.isp_userpass || state->dirty.vis_test) {
+-      pvr_setup_isp_faces_and_control(cmd_buffer, NULL);
+    }
+ 
+    bool skip_fs = fragment_state->is_passthrough &&
+@@ -8746,9 +8800,11 @@ static VkResult pvr_validate_draw_state(
+ 
+    fstencil_keep =
+       (dynamic_state->ds.stencil.front.op.fail == VK_STENCIL_OP_KEEP) &&
++      (dynamic_state->ds.stencil.front.op.depth_fail == VK_STENCIL_OP_KEEP) &&
+       (dynamic_state->ds.stencil.front.op.pass == VK_STENCIL_OP_KEEP);
+    bstencil_keep =
+       (dynamic_state->ds.stencil.back.op.fail == VK_STENCIL_OP_KEEP) &&
++      (dynamic_state->ds.stencil.back.op.depth_fail == VK_STENCIL_OP_KEEP) &&
+       (dynamic_state->ds.stencil.back.op.pass == VK_STENCIL_OP_KEEP);
+    fstencil_writemask_zero = (dynamic_state->ds.stencil.front.write_mask == 0);
+    bstencil_writemask_zero = (dynamic_state->ds.stencil.back.write_mask == 0);
+@@ -8818,9 +8874,21 @@ static VkResult pvr_validate_draw_state(
+    state->dirty.vertex_descriptors |= state->dirty.gfx_desc_dirty;
+    state->dirty.fragment_descriptors |= state->dirty.gfx_desc_dirty;
+ 
++   /* What the fragment shader's constants depend on, and what decides if there
++    * is a fragment shader at all: the state isn't emitted without one.
++    */
+    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
+        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
+        BITSET_TEST(dynamic_state->dirty,
++                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) ||
++       BITSET_TEST(dynamic_state->dirty,
++                   MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
++       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
++       BITSET_TEST(dynamic_state->dirty,
++                   MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
++       BITSET_TEST(dynamic_state->dirty,
++                   MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
++       BITSET_TEST(dynamic_state->dirty,
+                    MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES)) {
+       state->dirty.fragment_descriptors = true;
+    }
+@@ -9224,6 +9292,9 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuff
+ 
+    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+ 
++   if (!vertexCount || !instanceCount)
++      return;
++
+    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
+ 
+    pvr_update_draw_state(state, &draw_state);
+@@ -9270,6 +9341,9 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkComm
+ 
+    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+ 
++   if (!indexCount || !instanceCount)
++      return;
++
+    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
+ 
+    pvr_update_draw_state(state, &draw_state);
+@@ -10383,7 +10457,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(V
+    }
+ 
+    src_stage_mask = pvr_stage_mask_src(vk_src_stage_mask);
+-   dst_stage_mask = pvr_stage_mask_dst(vk_dst_stage_mask);
++   dst_stage_mask = pvr_cmd_buffer_in_render_pass(cmd_buffer)
++                       ? pvr_stage_mask_dst(vk_dst_stage_mask)
++                       : pvr_dependency_info_dst_stages(pDependencyInfo);
+ 
+    for (uint32_t stage = 0U; stage != PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
+       if (!(dst_stage_mask & BITFIELD_BIT(stage)))
+@@ -10400,6 +10476,15 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(V
+       state->barriers_needed[stage] &= ~src_stage_mask;
+    }
+ 
++   /* Geometry is always done before the fragments of the same render: only the
++    * fragments before the barrier are left to wait for.
++    */
++   if (pvr_cmd_buffer_in_render_pass(cmd_buffer) &&
++       dst_stage_mask == PVR_PIPELINE_STAGE_FRAG_BIT &&
++       src_stage_mask == PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS) {
++      src_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT;
++   }
++
+    if (src_stage_mask == 0 || dst_stage_mask == 0) {
+       is_barrier_needed = false;
+    } else if (src_stage_mask == PVR_PIPELINE_STAGE_GEOM_BIT &&
+@@ -10578,19 +10663,7 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkComm
+    memcpy(events_array, pEvents, sizeof(*events_array) * eventCount);
+ 
+    for (uint32_t i = 0; i < eventCount; i++) {
+-      const VkDependencyInfo *info = &pDependencyInfos[i];
+-      VkPipelineStageFlags2 mask = 0;
+-
+-      for (uint32_t j = 0; j < info->memoryBarrierCount; j++)
+-         mask |= info->pMemoryBarriers[j].dstStageMask;
+-
+-      for (uint32_t j = 0; j < info->bufferMemoryBarrierCount; j++)
+-         mask |= info->pBufferMemoryBarriers[j].dstStageMask;
+-
+-      for (uint32_t j = 0; j < info->imageMemoryBarrierCount; j++)
+-         mask |= info->pImageMemoryBarriers[j].dstStageMask;
+-
+-      stage_masks[i] = pvr_stage_mask_dst(mask);
++      stage_masks[i] = pvr_dependency_info_dst_stages(&pDependencyInfos[i]);
+ 
+       /* As for a pipeline barrier. */
+       for (uint32_t j = 0; j != PVR_NUM_SYNC_PIPELINE_STAGES; j++)
+--- a/src/imagination/vulkan/pvr_arch_cmd_query.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_query.c
+@@ -68,6 +68,8 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkC
+          .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS,
+       },
+    };
++
++   pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+ }
+ 
+ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
+@@ -142,6 +144,8 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResult
+          .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS | PVR_PIPELINE_STAGE_TRANSFER_BIT,
+       },
+    };
++
++   pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+ }
+ 
+ static inline const uint32_t
+--- a/src/imagination/vulkan/pvr_arch_descriptor_set.c
++++ b/src/imagination/vulkan/pvr_arch_descriptor_set.c
+@@ -174,6 +174,11 @@ write_sampled_image(const struct pvr_des
+    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+ 
++   if (!image_view) {
++      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
++      return;
++   }
++
+    struct pvr_image_descriptor sampled_image_desc =
+       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
+ 
+--- a/src/imagination/vulkan/pvr_arch_queue.c
++++ b/src/imagination/vulkan/pvr_arch_queue.c
+@@ -1172,11 +1172,19 @@ static VkResult pvr_process_queue_waits(
+       uint32_t stage_wait_count = 0;
+ 
+       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
+-         if (!(pvr_stage_mask_dst(waits[wait_idx].stage_mask) &
+-               BITFIELD_BIT(i))) {
+-            continue;
++         uint32_t stages = pvr_stage_mask_dst(waits[wait_idx].stage_mask);
++
++         /* Reads of the fragment shader can be in the vertex shader, see
++          * pvr_dependency_info_dst_stages().
++          */
++         if (waits[wait_idx].stage_mask &
++             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) {
++            stages |= PVR_PIPELINE_STAGE_GEOM_BIT;
+          }
+ 
++         if (!(stages & BITFIELD_BIT(i)))
++            continue;
++
+          stage_waits[stage_wait_count++] = (struct vk_sync_wait){
+             .sync = waits[wait_idx].sync,
+             .stage_mask = ~(VkPipelineStageFlags2)0,
+--- a/src/imagination/vulkan/pvr_pipeline.h
++++ b/src/imagination/vulkan/pvr_pipeline.h
+@@ -260,4 +260,49 @@ pvr_stage_mask_dst(VkPipelineStageFlags2
+    return pvr_stage_mask(stage_mask);
+ }
+ 
++/**
++ * \brief The stages that have to wait for a barrier.
++ *
++ * The compiler moves reads of buffers with a flat index from the fragment to
++ * the vertex shader (pco_nir_hoist_loads()): where a fragment shader reads what
++ * others wrote to buffers, the geometry waits too.
++ */
++static inline enum pvr_pipeline_stage_bits
++pvr_dependency_info_dst_stages(const VkDependencyInfo *info)
++{
++   const VkAccessFlags2 reads =
++      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
++      VK_ACCESS_2_MEMORY_READ_BIT;
++   const VkAccessFlags2 writes =
++      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++      VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
++      VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
++   VkPipelineStageFlags2 stage_mask = 0;
++   bool geometry_reads = false;
++
++   for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
++      const VkMemoryBarrier2 *barrier = &info->pMemoryBarriers[i];
++
++      stage_mask |= barrier->dstStageMask;
++      geometry_reads |=
++         (barrier->dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
++         (barrier->srcAccessMask & writes) && (barrier->dstAccessMask & reads);
++   }
++
++   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
++      const VkBufferMemoryBarrier2 *barrier = &info->pBufferMemoryBarriers[i];
++
++      stage_mask |= barrier->dstStageMask;
++      geometry_reads |=
++         (barrier->dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
++         (barrier->srcAccessMask & writes) && (barrier->dstAccessMask & reads);
++   }
++
++   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++)
++      stage_mask |= info->pImageMemoryBarriers[i].dstStageMask;
++
++   return pvr_stage_mask_dst(stage_mask) |
++          (geometry_reads ? PVR_PIPELINE_STAGE_GEOM_BIT : 0);
++}
++
+ #endif /* PVR_PIPELINE_H */
+--- a/src/imagination/vulkan/pvr_bo.c
++++ b/src/imagination/vulkan/pvr_bo.c
+@@ -345,6 +345,25 @@ void pvr_bo_cache_fini(struct pvr_device
+    simple_mtx_destroy(&cache->mtx);
+ }
+ 
++void pvr_bo_cache_trim(struct pvr_device *device)
++{
++   struct pvr_bo_cache *cache = &device->bo_cache;
++   struct list_head bos;
++
++   list_inithead(&bos);
++
++   simple_mtx_lock(&cache->mtx);
++   list_splicetail(&cache->bos, &bos);
++   list_inithead(&cache->bos);
++   cache->size = 0;
++   simple_mtx_unlock(&cache->mtx);
++
++   list_for_each_entry_safe (struct pvr_bo, bo, &bos, link) {
++      list_del(&bo->link);
++      pvr_bo_release(device, bo);
++   }
++}
++
+ static struct pvr_bo *pvr_bo_cache_get(struct pvr_device *device,
+                                        const struct pvr_winsys_heap *heap,
+                                        uint64_t size,
+@@ -451,6 +470,16 @@ VkResult pvr_bo_alloc(struct pvr_device
+                                            PVR_WINSYS_BO_TYPE_GPU,
+                                            pvr_bo_alloc_to_winsys_flags(flags),
+                                            &pvr_bo->bo);
++   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++      pvr_device_trim_buffers(device);
++      result =
++         device->ws->ops->buffer_create(device->ws,
++                                        size,
++                                        alignment,
++                                        PVR_WINSYS_BO_TYPE_GPU,
++                                        pvr_bo_alloc_to_winsys_flags(flags),
++                                        &pvr_bo->bo);
++   }
+    if (result != VK_SUCCESS)
+       goto err_free_bo;
+ 
+--- a/src/imagination/vulkan/pvr_bo.h
++++ b/src/imagination/vulkan/pvr_bo.h
+@@ -133,6 +133,7 @@ struct pvr_suballoc_bo {
+ 
+ void pvr_bo_cache_init(struct pvr_bo_cache *cache);
+ void pvr_bo_cache_fini(struct pvr_device *device);
++void pvr_bo_cache_trim(struct pvr_device *device);
+ 
+ VkResult pvr_bo_alloc(struct pvr_device *device,
+                       struct pvr_winsys_heap *heap,
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -445,6 +445,15 @@ VkResult pvr_AllocateMemory(VkDevice _de
+                                               type,
+                                               PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                               &mem->bo);
++      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++         pvr_device_trim(device);
++         result = device->ws->ops->buffer_create(device->ws,
++                                                 pAllocateInfo->allocationSize,
++                                                 alignment,
++                                                 type,
++                                                 PVR_WINSYS_BO_FLAG_CPU_ACCESS,
++                                                 &mem->bo);
++      }
+       if (result != VK_SUCCESS)
+          goto err_vk_device_memory_destroy;
+    }
+@@ -1168,6 +1177,60 @@ void pvr_render_state_cache_fini(struct
+    simple_mtx_destroy(&cache->mtx);
+ }
+ 
++/**
++ * \brief Drops all states, or those that hold a scratch buffer nothing else
++ * uses.
++ */
++static void pvr_render_state_cache_trim(struct pvr_device *device, bool all)
++{
++   struct pvr_render_state_cache *cache = &device->render_state_cache;
++   struct list_head entries;
++
++   list_inithead(&entries);
++
++   simple_mtx_lock(&cache->mtx);
++   list_for_each_entry_safe (struct pvr_render_state_cache_entry,
++                             entry,
++                             &cache->entries,
++                             link) {
++      if (!all && pvr_spm_scratch_buffer_is_current(
++                     device,
++                     entry->rstate.scratch_buffer)) {
++         continue;
++      }
++
++      list_del(&entry->link);
++      list_addtail(&entry->link, &entries);
++      cache->count--;
++   }
++   simple_mtx_unlock(&cache->mtx);
++
++   list_for_each_entry_safe (struct pvr_render_state_cache_entry,
++                             entry,
++                             &entries,
++                             link) {
++      list_del(&entry->link);
++      pvr_render_state_release(device, &entry->rstate);
++      vk_free(&device->vk.alloc, entry);
++   }
++}
++
++void pvr_device_trim_buffers(struct pvr_device *device)
++{
++   simple_mtx_lock(&device->memory_cache.mtx);
++   pvr_device_memory_cache_trim(device, 0, INT64_MAX);
++   simple_mtx_unlock(&device->memory_cache.mtx);
++
++   pvr_bo_cache_trim(device);
++}
++
++void pvr_device_trim(struct pvr_device *device)
++{
++   pvr_render_state_cache_trim(device, true);
++   pvr_rt_dataset_cache_trim(device);
++   pvr_device_trim_buffers(device);
++}
++
+ static bool
+ pvr_render_state_is_like(const struct pvr_render_state *rstate,
+                          const struct pvr_render_state *other,
+@@ -1251,6 +1314,13 @@ void pvr_render_state_cleanup(struct pvr
+    for (uint32_t i = 0; i < rstate->render_targets_count; i++)
+       pvr_render_targets_datasets_destroy(&rstate->render_targets[i]);
+ 
++   /* Don't keep old scratch buffers for it, they are large. */
++   if (!pvr_spm_scratch_buffer_is_current(device, rstate->scratch_buffer)) {
++      pvr_render_state_release(device, rstate);
++      pvr_render_state_cache_trim(device, false);
++      return;
++   }
++
+    entry = vk_alloc(&device->vk.alloc,
+                     sizeof(*entry),
+                     8U,
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -247,6 +247,11 @@ static inline void pvr_device_free_tile_
+ void pvr_device_memory_cache_init(struct pvr_device_memory_cache *cache);
+ void pvr_device_memory_cache_fini(struct pvr_device *device);
+ 
++/* Frees buffers kept for later. Takes no locks but those of their caches. */
++void pvr_device_trim_buffers(struct pvr_device *device);
++/* Frees everything kept for later. */
++void pvr_device_trim(struct pvr_device *device);
++
+ VkResult pvr_bind_memory(struct pvr_device *device,
+                          struct pvr_device_memory *mem,
+                          VkDeviceSize offset,
+--- a/src/imagination/vulkan/pvr_spm.c
++++ b/src/imagination/vulkan/pvr_spm.c
+@@ -147,6 +147,22 @@ void pvr_spm_scratch_buffer_release(stru
+    simple_mtx_unlock(&store->mtx);
+ }
+ 
++/** Whether new renders get this buffer. */
++bool pvr_spm_scratch_buffer_is_current(
++   struct pvr_device *device,
++   const struct pvr_spm_scratch_buffer *buffer)
++{
++   struct pvr_spm_scratch_buffer_store *store =
++      &device->spm_scratch_buffer_store;
++   bool is_current;
++
++   simple_mtx_lock(&store->mtx);
++   is_current = store->head_ref == buffer;
++   simple_mtx_unlock(&store->mtx);
++
++   return is_current;
++}
++
+ static void pvr_spm_scratch_buffer_store_set_head_ref_locked(
+    struct pvr_spm_scratch_buffer_store *store,
+    struct pvr_spm_scratch_buffer *buffer)
+@@ -198,7 +214,13 @@ VkResult pvr_spm_scratch_buffer_get_buff
+       if (store->head_ref)
+          pvr_spm_scratch_buffer_store_release_head_ref_locked(device, store);
+ 
+-      result = pvr_spm_scratch_buffer_alloc(device, size, &buffer);
++      /* A bit more, for renders that grow from frame to frame. */
++      result = pvr_spm_scratch_buffer_alloc(
++         device,
++         align64(size,
++                 MAX2(util_next_power_of_two64(size) / 8,
++                      device->ws->page_size)),
++         &buffer);
+       if (result != VK_SUCCESS) {
+          simple_mtx_unlock(&store->mtx);
+          *buffer_out = NULL;
+--- a/src/imagination/vulkan/pvr_spm.h
++++ b/src/imagination/vulkan/pvr_spm.h
+@@ -90,6 +90,9 @@ VkResult pvr_spm_scratch_buffer_get_buff
+    struct pvr_device *device,
+    uint64_t size,
+    struct pvr_spm_scratch_buffer **const buffer_out);
++bool pvr_spm_scratch_buffer_is_current(
++   struct pvr_device *device,
++   const struct pvr_spm_scratch_buffer *buffer);
+ void pvr_spm_scratch_buffer_release(struct pvr_device *device,
+                                     struct pvr_spm_scratch_buffer *buffer);
+ 
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -140,6 +140,33 @@ static bool pvr_rt_dataset_is_idle(struc
+    return true;
+ }
+ 
++/** Releases the datasets the GPU is done with. */
++void pvr_rt_dataset_cache_trim(struct pvr_device *device)
++{
++   struct pvr_rt_dataset_cache *cache = &device->rt_dataset_cache;
++   struct list_head idle;
++
++   list_inithead(&idle);
++
++   simple_mtx_lock(&cache->mtx);
++   list_for_each_entry_safe (struct pvr_rt_dataset,
++                             rt_dataset,
++                             &cache->datasets,
++                             link) {
++      if (!pvr_rt_dataset_is_idle(rt_dataset))
++         continue;
++
++      list_del(&rt_dataset->link);
++      list_addtail(&rt_dataset->link, &idle);
++   }
++   simple_mtx_unlock(&cache->mtx);
++
++   list_for_each_entry_safe (struct pvr_rt_dataset, rt_dataset, &idle, link) {
++      list_del(&rt_dataset->link);
++      pvr_rt_dataset_release(rt_dataset);
++   }
++}
++
+ /**
+  * \brief Takes a dataset for a render of this size out of the cache.
+  *
+--- a/src/imagination/vulkan/pvr_rt_dataset.h
++++ b/src/imagination/vulkan/pvr_rt_dataset.h
+@@ -80,6 +80,7 @@ void pvr_rt_vheap_rtc_data_fini(struct p
+ 
+ void pvr_rt_dataset_cache_init(struct pvr_rt_dataset_cache *cache);
+ void pvr_rt_dataset_cache_fini(struct pvr_device *device);
++void pvr_rt_dataset_cache_trim(struct pvr_device *device);
+ struct pvr_rt_dataset *pvr_rt_dataset_cache_get(struct pvr_device *device,
+                                                 uint32_t width,
+                                                 uint32_t height,
