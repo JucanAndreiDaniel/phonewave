@@ -1,5 +1,8 @@
 # Mesa's Vulkan driver and the firmware for phones with a PowerVR GE8320.
-# Build: image/pack vulkan-powervr
+# Build: image/pack vulkan-powervr-denial
+#
+# Arch Linux ARM has a vulkan-powervr, of a higher version: under that name an
+# update of the phone replaced this one, and Denial drew on the CPU.
 #
 # The driver of a newer Mesa than mesa-denial's, on which every compute job
 # locks the GPU up. OpenGL comes through Zink of mesa-powervr. Denial takes
@@ -10,16 +13,17 @@
 #
 # The compiler's helper programs run here, not on the phone: they need the
 # workstation's clang, llvm, libclc and spirv-llvm-translator.
-pkgname=vulkan-powervr
+pkgname=vulkan-powervr-denial
 _commit=f09f7bb330eede58cd775bec8a6b5b8d91e43faa
 _firmware=8a58f81883f7be458daa34e418cc4079f995b279
 pkgver=27.0.0_devel.20261222.${_commit:0:8}
-pkgrel=5
+pkgrel=1
 pkgdesc="Vulkan driver and firmware for the PowerVR GE8320"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
 license=("MIT AND LicenseRef-powervr-firmware")
 options=(!strip !debug !lto)
+provides=(vulkan-driver)
 depends=(mesa-powervr expat glibc libdrm libgcc libstdc++ libx11 libxcb
          libxshmfence vulkan-icd-loader wayland xcb-util-keysyms zlib zstd)
 _fw=https://gitlab.freedesktop.org/imagination/linux-firmware/-/raw/$_firmware
