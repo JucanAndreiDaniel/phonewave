@@ -364,6 +364,11 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
             }
             Step::Read(Ok(n)) => {
                 raw_buf.extend_from_slice(&chunk[..n]);
+                // Nobody waits for an answer that took too long: what comes
+                // now is for the next command.
+                if pending.as_ref().is_some_and(|p| p.reply.is_closed()) {
+                    pending = cmd_rx.try_recv().ok();
+                }
             }
         }
 
@@ -951,9 +956,15 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         cfg.port, cfg.interface
     ));
 
+    // A modem that has just started loses what it is sent first.
+    for _ in 0..10 {
+        if at.cmd_timeout("ATE0", Duration::from_secs(1)).await.is_ok() {
+            break;
+        }
+    }
+
     // Basic AT initialization
     for init in [
-        "ATE0",
         "AT+CMEE=2",
         "AT+CREG=2",
         "AT+CEREG=2",
@@ -1027,6 +1038,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         Routes,
         Tick,
         Stop,
+        HungUp,
     }
 
     loop {
@@ -1045,7 +1057,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
 
             future::or(
                 future::or(
-                    async { urc_rx.recv().await.map_or(Ev::Stop, Ev::Urc) },
+                    async { urc_rx.recv().await.map_or(Ev::HungUp, Ev::Urc) },
                     async { commands.recv().await.map_or(Ev::Stop, Ev::Cmd) },
                 ),
                 future::or(
@@ -1092,6 +1104,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
                 }
                 st.maybe_connect_data(d).await;
             }
+            Ev::HungUp => return Err("the modem hung up".into()),
             Ev::Urc(urc) => {
                 st.on_urc(d, urc).await;
             }
