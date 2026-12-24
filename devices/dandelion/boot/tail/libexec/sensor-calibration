@@ -1,8 +1,17 @@
 #!/bin/sh
 # Gives the light and proximity sensors what the factory measured on this
 # phone. It is in the nvcfg partition, which is only read here.
-dir=$(grep -ls '^mtk-scp-sensors$' /sys/bus/iio/devices/*/name | head -n 1)
-[ -n "$dir" ] || exit 0
+
+# The sensors come once their processor has started.
+for _ in $(seq 40); do
+	dir=$(grep -ls '^mtk-scp-sensors$' /sys/bus/iio/devices/*/name | head -n 1)
+	[ -z "$dir" ] || break
+	sleep 0.5
+done
+if [ -z "$dir" ]; then
+	echo "no sensors"
+	exit 1
+fi
 dir=${dir%/name}
 
 mnt=/run/sensor-calibration
