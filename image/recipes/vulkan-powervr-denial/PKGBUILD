@@ -17,7 +17,7 @@ pkgname=vulkan-powervr-denial
 _commit=f09f7bb330eede58cd775bec8a6b5b8d91e43faa
 _firmware=8a58f81883f7be458daa34e418cc4079f995b279
 pkgver=27.0.0_devel.20261222.${_commit:0:8}
-pkgrel=1
+pkgrel=2
 pkgdesc="Vulkan driver and firmware for the PowerVR GE8320"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
@@ -43,6 +43,7 @@ source=("mesa-$_commit.tar.gz::https://gitlab.freedesktop.org/mesa/mesa/-/archiv
         0011-pco-faster-shaders.patch
         0012-pvr-keep-colors-under-clips.patch
         0013-pvr-heap-of-small-devices.patch
+        0014-pvr-resolve-in-the-render.patch
         denial.conf
         start)
 sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
@@ -61,6 +62,7 @@ sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
             'ee0e95264dc80dd517c8a59bca2201cb9d256e3cbb309ac425967db52d584400'
             '6369ae80ce011289819e920cdee574dc89819a77116b941feb401a3d306bf285'
             '20fa70edf618ef1c5fe2f2fee0178ff9b9853cd441a4f2118abca9465070892d'
+            '88b2ff2a2e74ef89f224c5e14008b1a8c4afc6cb87ecbe21781692328bdb0fae'
             '73d66d55f1666613e6b783e67ae18dfab2af73937564bb9bb2345ad0bd0e12a0'
             'bd6ac3e616c5fe9d5b47904a619d6efa0c8d7230ba61a295f23a9cdf7dfdcb8f')
 # Unpacked in prepare: a second run would patch a patched tree.
