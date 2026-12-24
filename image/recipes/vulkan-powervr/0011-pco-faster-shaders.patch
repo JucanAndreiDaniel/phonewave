@@ -1,0 +1,1849 @@
+Compile shaders to less work.
+
+- Calculate what is the same for all pixels once per draw, in the preamble.
+  Loads must not write shared registers there: the data goes to another one.
+- Give the TPU a constant LOD in a shared register. One for each pixel takes it
+  four times as long.
+- Put two float operations into one instruction group.
+- Cut unused parts off sampling data that has vectors in it: it took 16
+  registers and 14 movs.
+- Leave multisampling code out if the state is static and doesn't need it.
+- Fold saturation and comparisons with zero, and swap sources instead of copies.
+- Zero workgroup memory with all invocations if naga does it with one.
+
+108 fragment shaders of Denial and its apps: 21406 -> 15044 groups. A textured,
+blended layer of 720x1600 on a GE8320: 4.6 -> 2.1 ms.
+
+Generated-by: LLM
+
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -660,6 +660,10 @@ visit_intrinsic(nir_intrinsic_instr *ins
+                      (state->options & nir_divergence_across_subgroups);
+       break;
+ 
++   case nir_intrinsic_is_null_descriptor:
++      is_divergent = src_divergent(instr->src[0], state);
++      break;
++
+    case nir_intrinsic_load_ubo:
+    case nir_intrinsic_load_ubo_vec4:
+    case nir_intrinsic_ldc_nv:
+@@ -912,6 +916,7 @@ visit_intrinsic(nir_intrinsic_instr *ins
+    case nir_intrinsic_load_tex_meta_pco:
+    case nir_intrinsic_load_smp_meta_pco:
+    case nir_intrinsic_smp_pco:
++   case nir_intrinsic_smp_shared_lod_pco:
+    case nir_intrinsic_smp_coeffs_pco:
+    case nir_intrinsic_smp_raw_pco:
+    case nir_intrinsic_pack_pco:
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -3231,6 +3231,10 @@ index("uint16_t", "smp_flags_pco")
+ # Outputs between 1-4 comps.
+ intrinsic("smp_pco", src_comp=[16, 4, 4], dest_comp=0, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+ 
++# smp_shared_lod_pco(data, tex_state, smp_state, lod)
++# Like smp_pco, with one LOD or bias for all pixels instead of one in the data.
++intrinsic("smp_shared_lod_pco", src_comp=[16, 4, 4, 1], dest_comp=0, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
++
+ # smp_coeffs_pco(data, tex_state, smp_state)
+ # Returns the calculated sampling coefficients for the given data and state words.
+ # Actually outputs 7/14 components, but NIR doesn't support those for num_components, so fake it as 16 for now.
+--- a/src/compiler/nir/nir_opt_preamble.c
++++ b/src/compiler/nir/nir_opt_preamble.c
+@@ -177,6 +177,7 @@ can_move_intrinsic(nir_intrinsic_instr *
+    case nir_intrinsic_load_cull_any_enabled_amd:
+    case nir_intrinsic_load_cull_small_triangle_precision_amd:
+    case nir_intrinsic_load_vbo_base_agx:
++   case nir_intrinsic_load_fs_meta_pco:
+       return true;
+ 
+    /* Intrinsics which can be moved depending on hardware */
+@@ -236,6 +237,11 @@ can_move_intrinsic(nir_intrinsic_instr *
+    case nir_intrinsic_load_constant_agx:
+    case nir_intrinsic_bindless_image_agx:
+    case nir_intrinsic_bindless_sampler_agx:
++   case nir_intrinsic_is_null_descriptor:
++   case nir_intrinsic_load_tex_state_pco:
++   case nir_intrinsic_load_smp_state_pco:
++   case nir_intrinsic_load_tex_meta_pco:
++   case nir_intrinsic_load_smp_meta_pco:
+       return can_move_srcs(&instr->instr, ctx);
+ 
+    /* Image/SSBO loads can be moved if they are CAN_REORDER and their
+--- a/src/imagination/pco/meson.build
++++ b/src/imagination/pco/meson.build
+@@ -25,8 +25,10 @@ libpowervr_compiler_files = files(
+   'pco_nir_pvfio.c',
+   'pco_nir_sync.c',
+   'pco_nir_tex.c',
++  'pco_nir_zero_shared.c',
+   'pco_nir_vk.c',
+   'pco_opt.c',
++  'pco_pair.c',
+   'pco_print.c',
+   'pco_ra.c',
+   'pco_schedule.c',
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -110,6 +110,12 @@ typedef struct _pco_fs_data {
+     */
+    bool single_sample_always_covered;
+ 
++   /** Whether alpha to coverage and alpha to one are off, and not dynamic. */
++   bool no_alpha_to_mask;
++
++   /** Whether the sample mask has all samples, and isn't dynamic. */
++   bool full_sample_mask;
++
+    pco_range tile_buffers;
+ 
+    pco_range sample_locations;
+--- a/src/imagination/pco/pco_debug.c
++++ b/src/imagination/pco/pco_debug.c
+@@ -42,7 +42,9 @@ static const struct debug_named_value pc
+      PCO_DEBUG_RA_SKIP_OPT,
+      "Skip attempting to allocate temps with the optimal amount during RA." },
+    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
+-   { "preamble", PCO_DEBUG_PREAMBLE, "Enable preamble shader." },
++   { "no_preamble", PCO_DEBUG_NO_PREAMBLE, "Disable preamble shader." },
++   { "no_pair", PCO_DEBUG_NO_PAIR, "One float operation per group." },
++   { "no_fold", PCO_DEBUG_NO_FOLD, "Don't fold comparisons and saturation." },
+    { "no_hoist", PCO_DEBUG_NO_HOIST, "Keep buffer loads in the fragment shader." },
+    DEBUG_NAMED_VALUE_END,
+ };
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -70,8 +70,10 @@ enum pco_debug {
+    PCO_DEBUG_RA_FORCE_SPILL = BITFIELD64_BIT(6),
+    PCO_DEBUG_RA_SKIP_OPT = BITFIELD64_BIT(7),
+    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
+-   PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
++   PCO_DEBUG_NO_PREAMBLE = BITFIELD64_BIT(9),
+    PCO_DEBUG_NO_HOIST = BITFIELD64_BIT(10),
++   PCO_DEBUG_NO_PAIR = BITFIELD64_BIT(11),
++   PCO_DEBUG_NO_FOLD = BITFIELD64_BIT(12),
+ };
+ 
+ extern uint64_t pco_debug;
+@@ -1822,12 +1824,12 @@ bool pco_nir_link_multiview(nir_shader *
+                             pco_data *consumer_data);
+ bool pco_nir_lower_algebraic(nir_shader *shader);
+ bool pco_nir_lower_algebraic_late(nir_shader *shader);
+-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
++bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, const pco_fs_data *fs);
+ bool pco_nir_lower_alu(nir_shader *shader);
+ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
+ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+ void pco_nir_lower_clip_cull_vars(nir_shader *shader);
+-bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
++bool pco_nir_lower_fs_intrinsics(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
+ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
+ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
+@@ -1842,12 +1844,18 @@ bool pco_nir_lower_tex(nir_shader *shade
+ bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
+ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
+ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
++bool pco_nir_opt_zero_shared(nir_shader *shader);
++bool pco_nir_lower_shared_lods(nir_shader *shader, pco_data *data);
+ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_point_size(nir_shader *shader);
+ bool pco_nir_point_size_xfb(nir_shader *shader);
+ bool pco_nir_prop_access(nir_shader *shader);
+ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
+ bool pco_opt(pco_shader *shader);
++
++bool pco_opt_fold(pco_shader *shader);
++
++bool pco_pair(pco_shader *shader);
+ bool pco_ra(pco_shader *shader);
+ bool pco_schedule(pco_shader *shader);
+ bool pco_shrink_vecs(pco_shader *shader);
+--- a/src/imagination/pco/pco_ir.c
++++ b/src/imagination/pco/pco_ir.c
+@@ -43,6 +43,7 @@ void pco_process_ir(pco_ctx *ctx, pco_sh
+    PCO_PASS(_, shader, pco_const_imms);
+    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
+    PCO_PASS(_, shader, pco_opt);
++   PCO_PASS(_, shader, pco_opt_fold);
+ 
+    do {
+       progress = false;
+@@ -54,6 +55,7 @@ void pco_process_ir(pco_ctx *ctx, pco_sh
+     */
+    PCO_PASS(_, shader, pco_schedule);
+    PCO_PASS(_, shader, pco_pre_ra_legalize);
++   PCO_PASS(_, shader, pco_pair);
+    PCO_PASS(_, shader, pco_ra);
+    PCO_PASS(_, shader, pco_post_ra_legalize);
+    PCO_PASS(_, shader, pco_end);
+--- a/src/imagination/pco/pco_legalize.c
++++ b/src/imagination/pco/pco_legalize.c
+@@ -86,6 +86,65 @@ static void insert_mov_ref(pco_instr *in
+    *ref = new_ref;
+ }
+ 
++/* Whether a source can take over the modifiers of a reference. */
++static bool src_supports_mods(const pco_instr *instr,
++                              unsigned src_index,
++                              pco_ref ref)
++{
++   return (!ref.neg || pco_instr_src_has_neg(instr, src_index)) &&
++          (!ref.abs || pco_instr_src_has_abs(instr, src_index)) &&
++          (!ref.flr || pco_instr_src_has_flr(instr, src_index)) &&
++          (!ref.oneminus || pco_instr_src_has_oneminus(instr, src_index)) &&
++          (!ref.clamp || pco_instr_src_has_clamp(instr, src_index)) &&
++          (!ref.elem || pco_instr_src_has_elem(instr, src_index));
++}
++
++/**
++ * \brief Try to legalize the source mappings by swapping commutative sources.
++ *
++ * Only some of the hardware sources can read shared and coefficient registers.
++ * Swapping is free, a mov is not.
++ *
++ * \param[in,out] instr PCO instr.
++ * \param[in] info PCO op info.
++ * \return True if progress was made.
++ */
++static bool try_swap_srcs(pco_instr *instr, const struct pco_op_info *info)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_IMADD32:
++      break;
++
++   default:
++      return false;
++   }
++
++   if (!info->src_intrn_map[0] || !info->src_intrn_map[1])
++      return false;
++
++   enum pco_io map0 = PCO_IO_S0 + info->src_intrn_map[0] - 1;
++   enum pco_io map1 = PCO_IO_S0 + info->src_intrn_map[1] - 1;
++   pco_ref src0 = instr->src[0];
++   pco_ref src1 = instr->src[1];
++
++   if (ref_src_map_valid(src1, map1, NULL) ||
++       !ref_src_map_valid(src1, map0, NULL) ||
++       !ref_src_map_valid(src0, map1, NULL)) {
++      return false;
++   }
++
++   if (!src_supports_mods(instr, 0, src1) || !src_supports_mods(instr, 1, src0))
++      return false;
++
++   instr->src[0] = src1;
++   instr->src[1] = src0;
++
++   return true;
++}
++
+ /**
+  * \brief Try to legalize an instruction's hardware source mappings.
+  *
+@@ -96,7 +155,13 @@ static void insert_mov_ref(pco_instr *in
+ static bool try_legalize_src_mappings(pco_instr *instr,
+                                       const struct pco_op_info *info)
+ {
+-   bool progress = false;
++   bool progress = try_swap_srcs(instr, info);
++
++   /* The TPU only gets a LOD for all pixels from a shared register. */
++   assert(instr->op != PCO_OP_SMP || pco_ref_is_null(instr->src[4]) ||
++          (pco_ref_is_reg(instr->src[4]) &&
++           pco_ref_get_reg_class(instr->src[4]) == PCO_REG_CLASS_SHARED));
++
+    bool needs_s124;
+ 
+    /* Check dests. */
+@@ -839,7 +904,12 @@ static bool try_legalize_large_hwreg_off
+       pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
+ 
+    pco_ref imm = pco_ref_imm32(min_large_offset);
+-   pco_movi32(&b, idx_reg, imm, .exec_cnd = pco_instr_get_exec_cnd(instr));
++   pco_movi32(&b,
++              idx_reg,
++              imm,
++              .exec_cnd = pco_instr_has_exec_cnd(instr)
++                             ? pco_instr_get_exec_cnd(instr)
++                             : PCO_EXEC_CND_E1_ZX);
+ 
+    /* Remap the offset for each large hwreg and replace it with the indexed
+     * register.
+--- a/src/imagination/pco/pco_map.py
++++ b/src/imagination/pco/pco_map.py
+@@ -3152,6 +3152,40 @@ group_map(O_FLUSH_P0,
+    ]
+ )
+ 
++for (op0, op1), pair_op in PAIR_OPS.items():
++   # The second op has the upper sources.
++   n0 = op0.num_srcs
++   n1 = op1.num_srcs
++
++   group_map(pair_op,
++      hdr=(I_IGRP_HDR_MAIN, [
++         ('oporg', 'p0_p1'),
++         ('olchk', OM_OLCHK),
++         ('w1p', True),
++         ('w0p', True),
++         ('cc', OM_EXEC_CND),
++         ('end', OM_END),
++         ('atom', OM_ATOM),
++         ('rpt', OM_RPT)
++      ]),
++      enc_ops=[
++         ('0', op0, [DEST(0)], [SRC(s) for s in range(n0)],
++          [(OM_SAT, OM_SAT)] if OM_SAT in op0.op_mods else []),
++         ('1', op1, [DEST(1)], [SRC(n0 + s) for s in range(n1)],
++          [(OM_SAT, OM_SAT1)] if OM_SAT in op1.op_mods else [])
++      ],
++      srcs=[(f's[{s}]', ('0', SRC(s)), f's{s}') for s in range(n0)] +
++           [(f's[{3 + s}]', ('1', SRC(s)), f's{3 + s}') for s in range(n1)],
++      iss=[
++         ('is[4]', 'ft0'),
++         ('is[5]', 'ft1'),
++      ],
++      dests=[
++         ('w[0]', ('0', DEST(0)), 'ft0'),
++         ('w[1]', ('1', DEST(0)), 'ft1'),
++      ]
++   )
++
+ group_map(O_MBYP2,
+    hdr=(I_IGRP_HDR_MAIN, [
+       ('oporg', 'p0_p1'),
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -955,6 +955,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+ {
+    bool internal = nir->info.internal;
+ 
++   if (nir->info.stage == MESA_SHADER_COMPUTE)
++      NIR_PASS(_, nir, pco_nir_opt_zero_shared);
++
+    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
+       pco_nir_link_clip_cull_vars(nir, NULL);
+ 
+@@ -1097,7 +1100,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       if (!internal && !data->fs.single_sample_always_covered)
+-         NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
++         NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, &data->fs);
+ 
+       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+ 
+@@ -1111,7 +1114,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out, &data->fs);
+       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+-      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
++      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, &data->fs);
+    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
+       /* If needed, duplicate the point size for xfb prior to it being clamped.
+        */
+@@ -1130,14 +1133,6 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
+    }
+ 
+-   if (!nir->info.internal && PCO_DEBUG(PREAMBLE)) {
+-      NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
+-                                            nir_reassociate_cse_heuristic);
+-
+-      NIR_PASS(_, nir, pco_nir_opt_preamble, data);
+-      NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
+-   }
+-
+    if (data->common.uses.usclib) {
+       assert(ctx->usclib);
+ 
+@@ -1199,6 +1194,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_sha
+ 
+    pco_nir_opt(ctx, nir, data, true);
+ 
++   /* After the library functions are inlined and constants are folded, else it
++    * takes constants for values that are worth keeping.
++    */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal &&
++       !PCO_DEBUG(NO_PREAMBLE)) {
++      bool preamble = false;
++
++      NIR_PASS(preamble, nir, pco_nir_opt_preamble, data);
++      NIR_PASS(preamble, nir, pco_nir_lower_shared_lods, data);
++      if (preamble) {
++         NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
++         pco_nir_opt(ctx, nir, data, true);
++      }
++   }
++
+    if (pco_should_print_nir(nir)) {
+       puts("after pco_lower_nir:");
+       nir_print_shader(nir, stdout);
+--- a/src/imagination/pco/pco_nir_preamble.c
++++ b/src/imagination/pco/pco_nir_preamble.c
+@@ -28,6 +28,11 @@
+ /* TODO: tweak this value. */
+ #define MAX_PREAMBLE_REGS 128u
+ 
++/* Registers past ROGUE_MAX_REG_OFFSET need an index register. The driver still
++ * adds a few shared registers to those it has allocated at this point.
++ */
++#define PREAMBLE_SHAREDS_LIMIT 224u
++
+ static void def_size(nir_def *def,
+                      unsigned *size,
+                      unsigned *align,
+@@ -47,16 +52,39 @@ static void def_size(nir_def *def,
+    *class = nir_preamble_class_general;
+ }
+ 
+-static float instr_cost(UNUSED nir_instr *instr, UNUSED const void *data)
++static float instr_cost(nir_instr *instr, UNUSED const void *data)
+ {
+-   /* TODO: add an actual cost calculation. */
+-   return 1.0f;
++   switch (instr->type) {
++   case nir_instr_type_alu:
++      /* Moves are only there to name components. */
++      if (nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op))
++         return 0.0f;
++
++      return 1.0f;
++
++   case nir_instr_type_intrinsic:
++      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++      /* The address, the load itself and the wait for the data. */
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_constant:
++         return 10.0f;
++
++      /* These are in shared registers already. */
++      default:
++         return 0.0f;
++      }
++
++   default:
++      return 0.0f;
++   }
+ }
+ 
+ static float rewrite_cost(UNUSED nir_def *def, UNUSED const void *data)
+ {
+-   /* TODO: add an actual cost calculation. */
+-   return 0.0f;
++   /* Shared registers can be read directly; only keep what saves something. */
++   return 0.1f;
+ }
+ 
+ static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
+@@ -67,6 +95,11 @@ static bool avoid_intr(const nir_intrins
+    case nir_intrinsic_load_workgroup_id:
+       return true;
+ 
++   /* Sampling instructions look for these. */
++   case nir_intrinsic_load_tex_state_pco:
++   case nir_intrinsic_load_smp_state_pco:
++      return true;
++
+    default:
+       break;
+    }
+@@ -95,7 +128,9 @@ bool pco_nir_opt_preamble(nir_shader *sh
+       .load_workgroup_size_allowed = true,
+       .def_size = def_size,
+       .preamble_storage_size = {
+-         [nir_preamble_class_general] = MAX_PREAMBLE_REGS,
++         [nir_preamble_class_general] =
++            MIN2(MAX_PREAMBLE_REGS,
++                 PREAMBLE_SHAREDS_LIMIT - data->common.shareds),
+          [nir_preamble_class_image] = 0u,
+          [nir_preamble_class_sampler] = 0u,
+       },
+@@ -108,6 +143,13 @@ bool pco_nir_opt_preamble(nir_shader *sh
+    unsigned size[nir_preamble_num_classes] = { 0u };
+    bool progress = false;
+ 
++   /* Compute and vertex shaders with a preamble lock the GPU up. */
++   if (shader->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   if (data->common.shareds >= PREAMBLE_SHAREDS_LIMIT)
++      return false;
++
+    NIR_PASS(progress, shader, nir_opt_preamble, &options, size);
+    if (!progress)
+       return false;
+@@ -169,6 +211,144 @@ static bool lower_vec_store_preamble(nir
+    return true;
+ }
+ 
++/* Number of different constant LODs in a shader that get a register. */
++#define MAX_SHARED_LODS 8u
++
++struct shared_lods {
++   uint32_t values[MAX_SHARED_LODS];
++   unsigned count;
++   unsigned max;
++   unsigned base;
++};
++
++static bool
++lower_shared_lod(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
++{
++   struct shared_lods *lods = cb_data;
++
++   if (intr->intrinsic != nir_intrinsic_smp_shared_lod_pco)
++      return false;
++
++   uint32_t value = nir_src_as_uint(intr->src[3]);
++   unsigned index = 0;
++   while (index < lods->count && lods->values[index] != value)
++      ++index;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   if (index == lods->max) {
++      /* Too many: use one for each pixel, at the end of the data. */
++      pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(intr) };
++      unsigned count = nir_intrinsic_range(intr);
++
++      flags.pplod = true;
++
++      /* The lookup options follow the LOD. */
++      unsigned pos = count - (flags.soo || flags.sno ? 1 : 0);
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned c = 0; c < ARRAY_SIZE(comps); ++c) {
++         comps[c] = c == pos ? intr->src[3].ssa
++                             : nir_channel(b,
++                                           intr->src[0].ssa,
++                                           c > pos ? c - 1 : c);
++      }
++
++      nir_def *smp =
++         nir_smp_pco(b,
++                     intr->def.num_components,
++                     nir_vec(b, comps, ARRAY_SIZE(comps)),
++                     intr->src[1].ssa,
++                     intr->src[2].ssa,
++                     .smp_flags_pco = flags._,
++                     .range = count + 1,
++                     .access = nir_intrinsic_access(intr));
++      nir_def_replace(&intr->def, smp);
++      return true;
++   }
++
++   if (index == lods->count)
++      lods->values[lods->count++] = value;
++
++   nir_src_rewrite(&intr->src[3],
++                   nir_load_preamble(b, 1, 32, .base = lods->base + index));
++   return true;
++}
++
++/**
++ * \brief Puts the constant LODs that all pixels share into shared registers.
++ *
++ * To be run after the preamble is generated.
++ */
++bool pco_nir_lower_shared_lods(nir_shader *shader, pco_data *data)
++{
++   const unsigned shareds = data->common.shareds + data->common.preamble.count;
++   struct shared_lods lods = {
++      .max = shareds > PREAMBLE_SHAREDS_LIMIT ? 0u : MAX_SHARED_LODS,
++      .base = data->common.preamble.count,
++   };
++
++   if (!nir_shader_intrinsics_pass(shader,
++                                   lower_shared_lod,
++                                   nir_metadata_control_flow,
++                                   &lods)) {
++      return false;
++   }
++
++   if (!lods.count)
++      return true;
++
++   nir_function_impl *preamble = nir_shader_get_preamble(shader);
++   nir_builder b = nir_builder_at(nir_after_impl(preamble));
++   for (unsigned l = 0; l < lods.count; ++l) {
++      nir_store_preamble(&b,
++                         nir_imm_int(&b, lods.values[l]),
++                         .base = lods.base + l);
++   }
++
++   data->common.preamble.count += lods.count;
++   data->common.uses.preamble = true;
++
++   return nir_progress(true, preamble, nir_metadata_control_flow);
++}
++
++/* Registers have 32 bits, bools have one. */
++static bool lower_bool_preamble(nir_builder *b,
++                                nir_intrinsic_instr *intr,
++                                UNUSED void *cb_data)
++{
++   b->cursor = nir_before_instr(&intr->instr);
++
++   if (intr->intrinsic == nir_intrinsic_load_preamble) {
++      if (intr->def.bit_size != 1u)
++         return false;
++
++      nir_def *load =
++         nir_load_preamble(b,
++                           intr->def.num_components,
++                           32u,
++                           .base = nir_intrinsic_base(intr),
++                           .preamble_class = nir_intrinsic_preamble_class(intr));
++
++      nir_def_replace(&intr->def, nir_ine_imm(b, load, 0));
++      return true;
++   }
++
++   if (intr->intrinsic == nir_intrinsic_store_preamble) {
++      nir_def *value = intr->src[0].ssa;
++      if (value->bit_size != 1u)
++         return false;
++
++      nir_src_rewrite(&intr->src[0],
++                      nir_bcsel(b,
++                                value,
++                                nir_imm_int(b, ~0),
++                                nir_imm_int(b, 0)));
++      return true;
++   }
++
++   return false;
++}
++
+ static bool lower_vec_preamble(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                UNUSED void *cb_data)
+@@ -197,8 +377,15 @@ bool pco_nir_lower_preamble_to_scalar(ni
+    if (shader->info.internal)
+       return false;
+ 
+-   return nir_shader_intrinsics_pass(shader,
+-                                     lower_vec_preamble,
+-                                     nir_metadata_control_flow,
+-                                     NULL);
++   bool progress = nir_shader_intrinsics_pass(shader,
++                                              lower_bool_preamble,
++                                              nir_metadata_control_flow,
++                                              NULL);
++
++   progress |= nir_shader_intrinsics_pass(shader,
++                                          lower_vec_preamble,
++                                          nir_metadata_control_flow,
++                                          NULL);
++
++   return progress;
+ }
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -731,8 +731,15 @@ static bool lower_demote_samples(nir_bui
+    return true;
+ }
+ 
+-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
++bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, const pco_fs_data *fs)
+ {
++   if (fs->no_alpha_to_mask) {
++      return nir_shader_intrinsics_pass(shader,
++                                        lower_demote_samples,
++                                        nir_metadata_control_flow,
++                                        NULL);
++   }
++
+    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
+    b.cursor =
+       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader)));
+@@ -850,7 +857,7 @@ bool pco_nir_pfo(nir_shader *shader, pco
+    /* TODO: instead of doing multiple passes, probably better to just cache all
+     * the stores
+     */
+-   if (!shader->info.internal && !fs->single_sample_always_covered) {
++   if (!shader->info.internal && !fs->no_alpha_to_mask) {
+       progress |= nir_shader_intrinsics_pass(shader,
+                                              lower_alpha_to_one,
+                                              nir_metadata_control_flow,
+@@ -1170,21 +1177,28 @@ static bool lower_front_face(nir_builder
+    return true;
+ }
+ 
+-static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
+-{
+-   nir_def *mask =
+-      nir_ubitfield_extract_imm(b,
+-                                nir_load_fs_meta_pco(b),
+-                                PVR_FS_META_SAMPLE_MASK_OFFSET,
+-                                PVR_FS_META_SAMPLE_MASK_LENGTH);
+-   mask = nir_iand(b, mask, nir_load_savmsk_vm_pco(b));
++static bool lower_sample_mask_in(nir_builder *b,
++                                 nir_intrinsic_instr *intr,
++                                 const pco_fs_data *fs)
++{
++   nir_def *mask = nir_load_savmsk_vm_pco(b);
++
++   if (!fs->full_sample_mask) {
++      nir_def *enabled =
++         nir_ubitfield_extract_imm(b,
++                                   nir_load_fs_meta_pco(b),
++                                   PVR_FS_META_SAMPLE_MASK_OFFSET,
++                                   PVR_FS_META_SAMPLE_MASK_LENGTH);
++      mask = nir_iand(b, enabled, mask);
++   }
++
+    nir_def_rewrite_uses(&intr->def, mask);
+    nir_instr_remove(&intr->instr);
+    return true;
+ }
+ 
+ static bool
+-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
++lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+ {
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+@@ -1193,7 +1207,7 @@ lower_fs_intr(nir_builder *b, nir_intrin
+       return lower_front_face(b, intr);
+ 
+    case nir_intrinsic_load_sample_mask_in:
+-      return lower_sample_mask_in(b, intr);
++      return lower_sample_mask_in(b, intr, cb_data);
+ 
+    /* Drop these, already handled by nir_lower_is_helper_invocation. */
+    case nir_intrinsic_demote:
+@@ -1208,14 +1222,14 @@ lower_fs_intr(nir_builder *b, nir_intrin
+    return false;
+ }
+ 
+-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
++bool pco_nir_lower_fs_intrinsics(nir_shader *shader, pco_fs_data *fs)
+ {
+    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+ 
+    return nir_shader_intrinsics_pass(shader,
+                                      lower_fs_intr,
+                                      nir_metadata_control_flow,
+-                                     NULL);
++                                     fs);
+ }
+ 
+ static bool
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -227,6 +227,31 @@ static inline bool tex_src_is_float(nir_
+    return nir_tex_instr_src_type(tex, src_idx) == nir_type_float;
+ }
+ 
++/**
++ * \brief Whether to give the TPU one LOD for all pixels.
++ *
++ * With one for each pixel in the data, it takes four times as long. It reads
++ * the shared one from a shared register, and only from there: constants are put
++ * into one by pco_nir_lower_shared_lods.
++ */
++static bool can_share_lod(const nir_builder *b,
++                          const pco_smp_params *params,
++                          nir_def *lod)
++{
++   if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
++       b->shader->info.internal) {
++      return false;
++   }
++
++   /* Not tried with these. */
++   if (params->addr_lo || params->sample_coeffs || params->sample_raw ||
++       params->write_data) {
++      return false;
++   }
++
++   return !PCO_DEBUG(NO_PREAMBLE) && nir_def_is_const(lod);
++}
++
+ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
+ {
+    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+@@ -257,19 +282,30 @@ nir_intrinsic_instr *pco_emit_nir_smp(ni
+ 
+    /* Emit LOD (if present). */
+    bool lod_present = false;
++   nir_def *shared_lod = NULL;
+    assert(!!params->lod_ddx == !!params->lod_ddy);
+    assert((!!params->lod_bias + !!params->lod_replace + !!params->lod_ddx) < 2);
+    if (params->lod_bias) {
+       lod_present = true;
+-      comps[count++] = params->lod_bias;
+ 
+-      smp_flags.pplod = true;
++      if (can_share_lod(b, params, params->lod_bias)) {
++         shared_lod = params->lod_bias;
++      } else {
++         comps[count++] = params->lod_bias;
++         smp_flags.pplod = true;
++      }
++
+       smp_flags.lod_mode = PCO_LOD_MODE_BIAS;
+    } else if (params->lod_replace) {
+       lod_present = true;
+-      comps[count++] = params->lod_replace;
+ 
+-      smp_flags.pplod = true;
++      if (can_share_lod(b, params, params->lod_replace)) {
++         shared_lod = params->lod_replace;
++      } else {
++         comps[count++] = params->lod_replace;
++         smp_flags.pplod = true;
++      }
++
+       smp_flags.lod_mode = PCO_LOD_MODE_REPLACE;
+    } else if (params->lod_ddx) {
+       lod_present = true;
+@@ -404,6 +440,19 @@ nir_intrinsic_instr *pco_emit_nir_smp(ni
+    if (!params->sample_components)
+       params->sample_components = 4;
+ 
++   if (shared_lod) {
++      nir_def *def = nir_smp_shared_lod_pco(b,
++                                            params->sample_components,
++                                            smp_data,
++                                            params->tex_state,
++                                            params->smp_state,
++                                            shared_lod,
++                                            .smp_flags_pco = smp_flags._,
++                                            .range = count);
++
++      return nir_def_as_intrinsic(def);
++   }
++
+    nir_def *def = nir_smp_pco(b,
+                               params->sample_components,
+                               smp_data,
+--- a/src/imagination/pco/pco_nir_zero_shared.c
++++ b/src/imagination/pco/pco_nir_zero_shared.c
+@@ -0,0 +1,295 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * \file pco_nir_zero_shared.c
++ *
++ * \brief Spreads the zeroing of workgroup memory over all invocations.
++ *
++ * WebGPU has to zero workgroup memory. Naga does it in the first invocation,
++ * with a store for each element, while the others wait at a barrier:
++ *
++ *    if (gl_LocalInvocationIndex == 0) {
++ *       a[0] = 0; a[1] = 0; ...
++ *    }
++ *    barrier();
++ *
++ * Every invocation can do a part of that instead.
++ */
++
++#include "nir.h"
++#include "nir_builder.h"
++#include "pco.h"
++#include "pco_internal.h"
++#include "util/bitset.h"
++#include "util/macros.h"
++#include "util/ralloc.h"
++
++#include <assert.h>
++#include <stdbool.h>
++
++/* Below that there is little to win. */
++#define MIN_STORES 32u
++
++#define MAX_VARS 8u
++
++struct zeroed_var {
++   nir_variable *var;
++   unsigned length;
++   unsigned count;
++   BITSET_WORD *elems;
++};
++
++static bool is_first_invocation(nir_src cond)
++{
++   nir_alu_instr *alu = nir_src_as_alu(cond);
++
++   if (!alu || alu->op != nir_op_ieq || alu->def.num_components != 1)
++      return false;
++
++   for (unsigned s = 0; s < 2; ++s) {
++      nir_intrinsic_instr *intr = nir_src_as_intrinsic(alu->src[s].src);
++
++      if (!intr || intr->intrinsic != nir_intrinsic_load_local_invocation_index)
++         continue;
++
++      return nir_src_is_const(alu->src[!s].src) &&
++             nir_alu_src_as_uint(alu->src[!s]) == 0;
++   }
++
++   return false;
++}
++
++/* Nothing may use workgroup memory before all invocations are done. */
++static bool barrier_follows(nir_if *nif)
++{
++   nir_block *block = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
++
++   nir_foreach_instr (instr, block) {
++      switch (instr->type) {
++      case nir_instr_type_load_const:
++      case nir_instr_type_undef:
++      case nir_instr_type_alu:
++      case nir_instr_type_deref:
++         continue;
++
++      case nir_instr_type_intrinsic: {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++
++         return intr->intrinsic == nir_intrinsic_barrier &&
++                nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
++                nir_intrinsic_memory_scope(intr) >= SCOPE_WORKGROUP &&
++                (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared);
++      }
++
++      default:
++         return false;
++      }
++   }
++
++   return false;
++}
++
++static struct zeroed_var *
++get_var(struct zeroed_var *vars, unsigned *count, nir_variable *var, void *ctx)
++{
++   for (unsigned v = 0; v < *count; ++v) {
++      if (vars[v].var == var)
++         return &vars[v];
++   }
++
++   if (*count == MAX_VARS)
++      return NULL;
++
++   struct zeroed_var *zeroed = &vars[(*count)++];
++   zeroed->var = var;
++   zeroed->length = glsl_get_length(var->type);
++   zeroed->elems =
++      rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(zeroed->length));
++
++   return zeroed;
++}
++
++/* Collects the arrays that the block zeroes, if it does nothing else. */
++static bool gather_vars(nir_block *block,
++                        struct zeroed_var *vars,
++                        unsigned *count,
++                        void *ctx)
++{
++   unsigned stores = 0;
++
++   nir_foreach_instr (instr, block) {
++      if (instr->type == nir_instr_type_load_const ||
++          instr->type == nir_instr_type_deref) {
++         continue;
++      }
++
++      if (instr->type != nir_instr_type_intrinsic)
++         return false;
++
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic != nir_intrinsic_store_deref)
++         return false;
++
++      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++      if (!nir_deref_mode_is(deref, nir_var_mem_shared) ||
++          deref->deref_type != nir_deref_type_array ||
++          !glsl_type_is_vector_or_scalar(deref->type) ||
++          !nir_src_is_const(deref->arr.index)) {
++         return false;
++      }
++
++      nir_deref_instr *parent = nir_deref_instr_parent(deref);
++      if (parent->deref_type != nir_deref_type_var ||
++          !glsl_type_is_array(parent->var->type)) {
++         return false;
++      }
++
++      if (!nir_src_is_const(intr->src[1]) ||
++          nir_intrinsic_write_mask(intr) !=
++             nir_component_mask(glsl_get_vector_elements(deref->type))) {
++         return false;
++      }
++
++      for (unsigned c = 0; c < nir_src_num_components(intr->src[1]); ++c) {
++         if (nir_src_comp_as_uint(intr->src[1], c) != 0)
++            return false;
++      }
++
++      struct zeroed_var *zeroed = get_var(vars, count, parent->var, ctx);
++      if (!zeroed)
++         return false;
++
++      uint64_t elem = nir_src_as_uint(deref->arr.index);
++      if (elem >= zeroed->length)
++         return false;
++
++      if (!BITSET_TEST(zeroed->elems, elem)) {
++         BITSET_SET(zeroed->elems, elem);
++         ++zeroed->count;
++      }
++
++      ++stores;
++   }
++
++   for (unsigned v = 0; v < *count; ++v) {
++      if (vars[v].count != vars[v].length)
++         return false;
++   }
++
++   return stores >= MIN_STORES;
++}
++
++static void zero_elem(nir_builder *b, nir_variable *var, nir_def *elem)
++{
++   nir_deref_instr *deref =
++      nir_build_deref_array(b, nir_build_deref_var(b, var), elem);
++   const unsigned comps = glsl_get_vector_elements(deref->type);
++
++   nir_store_deref(b,
++                   deref,
++                   nir_imm_zero(b, comps, glsl_get_bit_size(deref->type)),
++                   nir_component_mask(comps));
++}
++
++static bool spread_zeroing(nir_builder *b, nir_if *nif, unsigned invocations)
++{
++   if (!is_first_invocation(nif->condition) ||
++       !nir_cf_list_is_empty_block(&nif->else_list) ||
++       !exec_list_is_singular(&nif->then_list) || !barrier_follows(nif)) {
++      return false;
++   }
++
++   struct zeroed_var vars[MAX_VARS] = { 0 };
++   unsigned count = 0;
++   void *ctx = ralloc_context(NULL);
++   bool progress =
++      gather_vars(nir_if_first_then_block(nif), vars, &count, ctx);
++
++   if (progress) {
++      b->cursor = nir_before_cf_node(&nif->cf_node);
++      nir_def *index = nir_load_local_invocation_index(b);
++
++      for (unsigned v = 0; v < count; ++v) {
++         for (unsigned first = 0; first < vars[v].length;
++              first += invocations) {
++            nir_def *elem = nir_iadd_imm(b, index, first);
++
++            if (first + invocations <= vars[v].length) {
++               zero_elem(b, vars[v].var, elem);
++               continue;
++            }
++
++            nir_push_if(b, nir_ult_imm(b, elem, vars[v].length));
++            zero_elem(b, vars[v].var, elem);
++            nir_pop_if(b, NULL);
++         }
++      }
++
++      nir_cf_node_remove(&nif->cf_node);
++   }
++
++   ralloc_free(ctx);
++
++   return progress;
++}
++
++static bool
++spread_in_cf_list(nir_builder *b, struct exec_list *list, unsigned invocations)
++{
++   bool progress = false;
++
++   foreach_list_typed_safe (nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++
++         if (spread_zeroing(b, nif, invocations)) {
++            /* The blocks around it were merged. */
++            return true;
++         }
++
++         progress |= spread_in_cf_list(b, &nif->then_list, invocations);
++         progress |= spread_in_cf_list(b, &nif->else_list, invocations);
++         break;
++      }
++
++      case nir_cf_node_loop:
++         progress |= spread_in_cf_list(b,
++                                       &nir_cf_node_as_loop(node)->body,
++                                       invocations);
++         break;
++
++      default:
++         break;
++      }
++   }
++
++   return progress;
++}
++
++/**
++ * \brief Spreads the zeroing of workgroup memory over all invocations.
++ *
++ * \param[in,out] shader NIR shader.
++ * \return True if the pass made progress.
++ */
++bool pco_nir_opt_zero_shared(nir_shader *shader)
++{
++   const unsigned invocations = shader->info.workgroup_size[0] *
++                                shader->info.workgroup_size[1] *
++                                shader->info.workgroup_size[2];
++
++   if (shader->info.workgroup_size_variable || invocations < 2)
++      return false;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
++   nir_builder b = nir_builder_create(impl);
++   bool progress = false;
++
++   while (spread_in_cf_list(&b, &impl->body, invocations))
++      progress = true;
++
++   return nir_progress(progress, impl, nir_metadata_none);
++}
+--- a/src/imagination/pco/pco_ops.py
++++ b/src/imagination/pco/pco_ops.py
+@@ -155,6 +155,7 @@ OM_EXEC_CND = op_mod_enum('exec_cnd', [
+ ], print_early=True, unset=True)
+ OM_RPT = op_mod('rpt', BaseType.uint, print_early=True, nzdefault=1, unset=True)
+ OM_SAT = op_mod('sat', BaseType.bool)
++OM_SAT1 = op_mod('sat1', BaseType.bool)
+ OM_LP = op_mod('lp', BaseType.bool)
+ OM_SCALE = op_mod('scale', BaseType.bool)
+ OM_ROUNDZERO = op_mod('roundzero', BaseType.bool)
+@@ -528,6 +529,15 @@ O_FLUSH_P0 = hw_op('flush.p0', [OM_EXEC_
+ 
+ O_MBYP2 = hw_op('mbyp2', OM_ALU, 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+ 
++# Two independent ops in the first two phases of an instruction group.
++PAIR_OPS = {
++   (op0, op1): hw_op(f'{op0.name}_{op1.name}', OM_ALU + [OM_SAT, OM_SAT1],
++                     2, op0.num_srcs + op1.num_srcs, [],
++                     op0.src_mods + op1.src_mods)
++   for op0 in (O_FADD, O_FMUL, O_FMAD, O_MBYP)
++   for op1 in (O_FADD, O_FMUL, O_FMAD, O_MBYP)
++}
++
+ # Pseudo-ops (unmapped).
+ O_FNEG = pseudo_op('fneg', OM_ALU, 1, 1)
+ O_FABS = pseudo_op('fabs', OM_ALU, 1, 1)
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -261,6 +261,17 @@ static inline bool try_back_prop_instr(s
+    if (pco_ref_is_idx_reg(*pdest_from))
+       return false;
+ 
++   /* Data that comes back later, from a load for example, doesn't go to the
++    * shared register that is asked for, but to the first of an aligned group.
++    */
++   if (pco_ref_is_reg(*pdest_from) &&
++       pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_SHARED) {
++      pco_foreach_instr_src (psrc, instr) {
++         if (pco_ref_is_drc(*psrc))
++            return false;
++      }
++   }
++
+    if (pco_ref_is_reg(*pdest_from) &&
+        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
+       return false;
+@@ -386,9 +397,10 @@ static inline bool can_fwd_prop_src(cons
+     * feature/arch-agnostic.
+     */
+ 
++   /* Unpacking the color that is blended with is the exception. */
+    if (pco_ref_is_reg(*from) &&
+        pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
+-      return false;
++      return to_instr->op == PCO_OP_UNPCK;
+    }
+ 
+    return true;
+@@ -565,6 +577,155 @@ bool pco_opt(pco_shader *shader)
+    return progress;
+ }
+ 
++/* Finds the constant or register that an SSA value is a copy of. */
++static inline pco_ref resolve_copy(pco_instr **writes, pco_ref ref)
++{
++   while (pco_ref_is_ssa(ref) && !pco_ref_has_mods_set(ref)) {
++      const pco_instr *parent = writes[ref.val];
++
++      if (!parent || (parent->op != PCO_OP_MOV && parent->op != PCO_OP_MBYP))
++         break;
++
++      ref = parent->src[0];
++   }
++
++   return ref;
++}
++
++static inline bool is_zero(pco_instr **writes, pco_ref ref)
++{
++   ref = resolve_copy(writes, ref);
++
++   return !pco_ref_has_mods_set(ref) && pco_refs_are_equal(ref, pco_zero, true);
++}
++
++/* A select tests its condition for being non-zero, which comparing it with zero
++ * first doesn't change.
++ */
++static inline bool try_fold_select(pco_instr **writes, pco_instr *instr)
++{
++   if (instr->op != PCO_OP_BCSEL || !pco_ref_is_ssa(instr->src[0]))
++      return false;
++
++   const pco_instr *cmp = writes[instr->src[0].val];
++   if (!cmp || cmp->op != PCO_OP_BCMP)
++      return false;
++
++   enum pco_tst_op_main op = pco_instr_get_tst_op_main(cmp);
++   if (op != PCO_TST_OP_MAIN_EQUAL && op != PCO_TST_OP_MAIN_NOTEQUAL)
++      return false;
++
++   /* Negative zero is zero for floats, but not for the select. */
++   enum pco_tst_type_main type = pco_instr_get_tst_type_main(cmp);
++   if (type != PCO_TST_TYPE_MAIN_S32 && type != PCO_TST_TYPE_MAIN_U32)
++      return false;
++
++   if (!is_zero(writes, cmp->src[1]) || !pco_ref_is_ssa(cmp->src[0]) ||
++       pco_ref_has_mods_set(cmp->src[0]) ||
++       pco_ref_get_bits(cmp->src[0]) != 32) {
++      return false;
++   }
++
++   instr->src[0] = cmp->src[0];
++   if (op == PCO_TST_OP_MAIN_EQUAL) {
++      pco_ref tmp = instr->src[1];
++      instr->src[1] = instr->src[2];
++      instr->src[2] = tmp;
++   }
++
++   return true;
++}
++
++/* Saturates in the instruction that calculates the value. */
++static inline bool try_fold_sat(pco_instr **writes,
++                                const unsigned *use_counts,
++                                pco_instr *instr)
++{
++   if (instr->op != PCO_OP_FADD || !pco_instr_get_sat(instr) ||
++       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
++       pco_instr_get_rpt(instr) > 1) {
++      return false;
++   }
++
++   pco_ref src = instr->src[0];
++   if (!pco_ref_is_ssa(src) || pco_ref_has_mods_set(src) ||
++       !is_zero(writes, instr->src[1]) || use_counts[src.val] != 1) {
++      return false;
++   }
++
++   pco_instr *parent = writes[src.val];
++   if (!parent || parent->parent_block != instr->parent_block)
++      return false;
++
++   if (parent->op != PCO_OP_FADD && parent->op != PCO_OP_FMUL &&
++       parent->op != PCO_OP_FMAD) {
++      return false;
++   }
++
++   if (pco_instr_get_exec_cnd(parent) != PCO_EXEC_CND_E1_ZX ||
++       pco_instr_get_rpt(parent) > 1 || !pco_ref_is_ssa(instr->dest[0])) {
++      return false;
++   }
++
++   pco_instr_set_sat(parent, true);
++   parent->dest[0] = instr->dest[0];
++   writes[instr->dest[0].val] = parent;
++   writes[src.val] = NULL;
++   pco_instr_delete(instr);
++
++   return true;
++}
++
++/**
++ * \brief Folds instructions into the ones that make or use their values.
++ *
++ * \param[in,out] shader PCO shader.
++ * \return True if the pass made progress.
++ */
++bool pco_opt_fold(pco_shader *shader)
++{
++   bool progress = false;
++
++   if (PCO_DEBUG(NO_FOLD))
++      return false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      pco_instr **writes =
++         rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
++      unsigned *use_counts =
++         rzalloc_array_size(writes, sizeof(*use_counts), func->next_ssa);
++
++      pco_foreach_instr_in_func (instr, func) {
++         pco_foreach_instr_src_ssa (psrc, instr) {
++            ++use_counts[psrc->val];
++         }
++      }
++
++      /* Conditions of ifs aren't sources of instructions. */
++      pco_foreach_ssa_bool_if_in_func (pif, func) {
++         use_counts[pif->cond.val] += 2;
++      }
++
++      pco_foreach_instr_in_func_safe (instr, func) {
++         pco_foreach_instr_dest_ssa (pdest, instr) {
++            writes[pdest->val] = instr;
++         }
++
++         if (try_fold_sat(writes, use_counts, instr)) {
++            progress = true;
++            continue;
++         }
++
++         while (try_fold_select(writes, instr))
++            progress = true;
++      }
++
++      ralloc_free(writes);
++   }
++
++   return progress;
++}
++
+ /**
+  * \brief Checks whether an instruction has side-effects.
+  *
+@@ -679,16 +840,6 @@ bool pco_dce(pco_shader *shader)
+    return progress;
+ }
+ 
+-static inline bool only_uncollated_elems(pco_instr *vec)
+-{
+-   pco_foreach_instr_src (psrc, vec) {
+-      if (pco_ref_get_chans(*psrc) > 1)
+-         return false;
+-   }
+-
+-   return true;
+-}
+-
+ /**
+  * \brief Shrinks vectors with unused components.
+  *
+@@ -704,10 +855,6 @@ bool pco_shrink_vecs(pco_shader *shader)
+          if (vec->op != PCO_OP_VEC)
+             continue;
+ 
+-         /* Can't shrink if has collated elems. */
+-         if (!only_uncollated_elems(vec))
+-            continue;
+-
+          pco_ref *pdest = &vec->dest[0];
+          unsigned chans_used = 0;
+          unsigned chans = pco_ref_get_chans(*pdest);
+@@ -736,13 +883,19 @@ bool pco_shrink_vecs(pco_shader *shader)
+          ++chans_used;
+          assert(chans_used <= chans);
+ 
++         /* Elements can have several channels: keep whole ones. */
++         unsigned srcs_used = 0;
++         unsigned chans_kept = 0;
++         while (chans_kept < chans_used)
++            chans_kept += pco_ref_get_chans(vec->src[srcs_used++]);
++
+          /* Whole vec used, skip. */
+-         if (chans_used == chans)
++         if (srcs_used == vec->num_srcs)
+             continue;
+ 
+          /* Update the vec. */
+-         vec->num_srcs = chans_used;
+-         *pdest = pco_ref_chans(*pdest, chans_used);
++         vec->num_srcs = srcs_used;
++         *pdest = pco_ref_chans(*pdest, chans_kept);
+ 
+          progress = true;
+       }
+--- a/src/imagination/pco/pco_pair.c
++++ b/src/imagination/pco/pco_pair.c
+@@ -0,0 +1,318 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * \file pco_pair.c
++ *
++ * \brief Puts two independent float operations into one instruction group.
++ *
++ * An instruction group has two float units, in phases 0 and 1, that each write
++ * a register. A group takes the same time with one of them or both.
++ */
++
++#include "pco.h"
++#include "pco_builder.h"
++#include "pco_internal.h"
++#include "util/macros.h"
++
++#include <assert.h>
++#include <stdbool.h>
++
++/* How far to look for a second operation. Moving one up lengthens the live
++ * range of its result.
++ */
++#define PCO_PAIR_MAX_DISTANCE 16u
++
++/* The instructions of the block after one of them. */
++#define foreach_later_instr(instr, from)                                 \
++   for (pco_instr *instr = pco_next_instr(from);                         \
++        instr && instr->parent_block == (from)->parent_block;            \
++        instr = pco_next_instr(instr))
++
++#define PCO_PAIR_OP_COUNT 4
++
++static const enum pco_op pair_ops[PCO_PAIR_OP_COUNT][PCO_PAIR_OP_COUNT] = {
++   { PCO_OP_FADD_FADD, PCO_OP_FADD_FMUL, PCO_OP_FADD_FMAD, PCO_OP_FADD_MBYP },
++   { PCO_OP_FMUL_FADD, PCO_OP_FMUL_FMUL, PCO_OP_FMUL_FMAD, PCO_OP_FMUL_MBYP },
++   { PCO_OP_FMAD_FADD, PCO_OP_FMAD_FMUL, PCO_OP_FMAD_FMAD, PCO_OP_FMAD_MBYP },
++   { PCO_OP_MBYP_FADD, PCO_OP_MBYP_FMUL, PCO_OP_MBYP_FMAD, PCO_OP_MBYP_MBYP },
++};
++
++static int pair_op_index(const pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++      return 0;
++   case PCO_OP_FMUL:
++      return 1;
++   case PCO_OP_FMAD:
++      return 2;
++   case PCO_OP_MBYP:
++      return 3;
++   default:
++      return -1;
++   }
++}
++
++/* Registers that hold the same value wherever they are read. */
++static bool ref_is_simple(pco_ref ref)
++{
++   if (!pco_ref_is_scalar(ref))
++      return false;
++
++   if (pco_ref_is_ssa(ref) || pco_ref_is_vreg(ref))
++      return true;
++
++   if (!pco_ref_is_reg(ref))
++      return false;
++
++   switch (pco_ref_get_reg_class(ref)) {
++   case PCO_REG_CLASS_CONST:
++      return true;
++
++   case PCO_REG_CLASS_COEFF:
++   case PCO_REG_CLASS_SHARED:
++      return pco_ref_get_reg_index(ref) <= ROGUE_MAX_REG_OFFSET;
++
++   default:
++      return false;
++   }
++}
++
++static bool can_pair(const pco_instr *instr)
++{
++   if (pair_op_index(instr) < 0)
++      return false;
++
++   if (pco_instr_get_olchk(instr) || pco_instr_get_end(instr) ||
++       pco_instr_get_atom(instr) || pco_instr_get_rpt(instr) > 1) {
++      return false;
++   }
++
++   if (!pco_ref_is_ssa(instr->dest[0]) && !pco_ref_is_vreg(instr->dest[0]))
++      return false;
++
++   if (!pco_ref_is_scalar(instr->dest[0]) ||
++       pco_ref_has_mods_set(instr->dest[0])) {
++      return false;
++   }
++
++   pco_foreach_instr_src (psrc, instr) {
++      if (!ref_is_simple(*psrc))
++         return false;
++   }
++
++   return true;
++}
++
++/* Operations that others can be moved past, if they don't share registers. */
++static bool can_move_past(const pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_FRCP:
++   case PCO_OP_FRSQ:
++   case PCO_OP_FLOG:
++   case PCO_OP_FEXP:
++   case PCO_OP_MBYP:
++   case PCO_OP_MOVI32:
++   case PCO_OP_PCK:
++   case PCO_OP_UNPCK:
++   case PCO_OP_ADD64_32:
++   case PCO_OP_IMADD32:
++   case PCO_OP_IADD32:
++   case PCO_OP_LOGICAL:
++   case PCO_OP_SHIFT:
++   case PCO_OP_UBFE:
++   case PCO_OP_IBFE:
++   case PCO_OP_SCMP:
++   case PCO_OP_BCMP:
++   case PCO_OP_BCSEL:
++   case PCO_OP_CSEL:
++   case PCO_OP_MIN:
++   case PCO_OP_MAX:
++   case PCO_OP_VEC:
++   case PCO_OP_COMP:
++      break;
++
++   default:
++      return pair_op_index(instr) >= 0;
++   }
++
++   return true;
++}
++
++static bool refs_conflict(pco_ref ref0, pco_ref ref1)
++{
++   if (pco_ref_is_ssa(ref0) && pco_ref_is_ssa(ref1))
++      return ref0.val == ref1.val;
++
++   if (pco_ref_is_vreg(ref0) && pco_ref_is_vreg(ref1))
++      return ref0.val == ref1.val;
++
++   return false;
++}
++
++/* Whether the order of two instructions matters. */
++static bool instrs_conflict(const pco_instr *first, const pco_instr *second)
++{
++   pco_foreach_instr_dest (pdest0, first) {
++      pco_foreach_instr_src (psrc1, second) {
++         if (refs_conflict(*pdest0, *psrc1))
++            return true;
++      }
++
++      pco_foreach_instr_dest (pdest1, second) {
++         if (refs_conflict(*pdest0, *pdest1))
++            return true;
++      }
++
++      /* Predicates decide what is executed. */
++      if (pco_ref_is_pred(*pdest0))
++         return true;
++   }
++
++   pco_foreach_instr_src (psrc0, first) {
++      pco_foreach_instr_dest (pdest1, second) {
++         if (refs_conflict(*psrc0, *pdest1))
++            return true;
++      }
++   }
++
++   return false;
++}
++
++/* Checks the sources of the second operation, which come from S3, S4 and S5. */
++static bool map_upper_srcs(const pco_instr *instr, pco_ref *srcs)
++{
++   for (unsigned s = 0; s < instr->num_srcs; ++s)
++      srcs[s] = instr->src[s];
++
++   for (unsigned swap = 0; swap < 2; ++swap) {
++      bool valid = true;
++
++      for (unsigned s = 0; s < instr->num_srcs; ++s)
++         valid &= ref_src_map_valid(srcs[s], PCO_IO_S3 + s, NULL);
++
++      if (valid)
++         return true;
++
++      if (swap || instr->num_srcs < 2 || pco_ref_has_mods_set(srcs[0]) ||
++          pco_ref_has_mods_set(srcs[1])) {
++         break;
++      }
++
++      pco_ref tmp = srcs[0];
++      srcs[0] = srcs[1];
++      srcs[1] = tmp;
++   }
++
++   return false;
++}
++
++static pco_instr *find_second(pco_instr *first, pco_ref *srcs)
++{
++   unsigned distance = 0;
++
++   foreach_later_instr (instr, first) {
++      if (++distance > PCO_PAIR_MAX_DISTANCE)
++         break;
++
++      if (can_pair(instr) &&
++          pco_instr_get_exec_cnd(instr) == pco_instr_get_exec_cnd(first) &&
++          map_upper_srcs(instr, srcs)) {
++         bool conflict = false;
++
++         foreach_later_instr (prev, first) {
++            if (prev == instr)
++               break;
++
++            if (instrs_conflict(prev, instr)) {
++               conflict = true;
++               break;
++            }
++         }
++
++         if (!conflict && !instrs_conflict(first, instr))
++            return instr;
++      }
++
++      if (!can_move_past(instr))
++         break;
++   }
++
++   return NULL;
++}
++
++static bool op_has_sat(const pco_instr *instr)
++{
++   return pco_instr_has_mod(instr, PCO_OP_MOD_SAT) && pco_instr_get_sat(instr);
++}
++
++/**
++ * \brief Pairs float operations.
++ *
++ * To be run before register allocation, which would add dependencies.
++ *
++ * \param[in,out] shader PCO shader.
++ * \return True if the pass made progress.
++ */
++bool pco_pair(pco_shader *shader)
++{
++   bool progress = false;
++
++   if (PCO_DEBUG(NO_PAIR))
++      return false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      pco_foreach_block_in_func (block, func) {
++         pco_instr *first = list_is_empty(&block->instrs)
++                               ? NULL
++                               : pco_first_instr(block);
++
++         while (first) {
++            pco_ref srcs[3];
++            pco_instr *second =
++               can_pair(first) ? find_second(first, srcs) : NULL;
++
++            if (!second) {
++               first = pco_next_instr(first);
++               if (first && first->parent_block != block)
++                  break;
++               continue;
++            }
++
++            pco_instr *pair =
++               pco_instr_create(func, 2, first->num_srcs + second->num_srcs);
++
++            pair->op = pair_ops[pair_op_index(first)][pair_op_index(second)];
++            pair->dest[0] = first->dest[0];
++            pair->dest[1] = second->dest[0];
++            for (unsigned s = 0; s < first->num_srcs; ++s)
++               pair->src[s] = first->src[s];
++            for (unsigned s = 0; s < second->num_srcs; ++s)
++               pair->src[first->num_srcs + s] = srcs[s];
++
++            pco_instr_set_exec_cnd(pair, pco_instr_get_exec_cnd(first));
++            pco_instr_set_rpt(pair, 1);
++            pco_instr_set_sat(pair, op_has_sat(first));
++            pco_instr_set_sat1(pair, op_has_sat(second));
++
++            pco_builder b =
++               pco_builder_create(func, pco_cursor_before_instr(first));
++            pco_builder_insert_instr(&b, pair);
++
++            pco_instr_delete(first);
++            pco_instr_delete(second);
++
++            first = pair;
++            progress = true;
++         }
++      }
++   }
++
++   return progress;
++}
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -538,6 +538,9 @@ static pco_instr *trans_load_input_fs(tr
+          pco_ref xy_p[] = { pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC),
+                             pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC) };
+ 
++         if (fs_data->single_sample_always_covered)
++            return pco_mov(&tctx->b, dest, xy_p[component]);
++
+          return pco_csel(&tctx->b,
+                          dest,
+                          fs_is_single_sampled(tctx),
+@@ -1013,6 +1016,14 @@ static pco_instr *trans_load_common_stor
+       assert(offset < range->count);
+ 
+       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
++
++      /* Push constants don't change: whatever uses them can read them, unless
++       * that takes an index register.
++       */
++      if (reg_class == PCO_REG_CLASS_SHARED &&
++          range->start + offset + chans - 1 <= ROGUE_MAX_REG_OFFSET)
++         return pco_mov(&tctx->b, dest, src, .rpt = chans);
++
+       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
+    }
+ 
+@@ -2084,7 +2095,8 @@ static pco_instr *lower_load_tex_smp_sta
+ static pco_instr *lower_smp(trans_ctx *tctx,
+                             nir_intrinsic_instr *intr,
+                             pco_ref *dest,
+-                            pco_ref data)
++                            pco_ref data,
++                            pco_ref shared_lod)
+ {
+    pco_smp_flags smp_flags = { ._ = nir_intrinsic_smp_flags_pco(intr) };
+    unsigned data_comps = nir_intrinsic_range(intr);
+@@ -2113,6 +2125,7 @@ static pco_instr *lower_smp(trans_ctx *t
+       break;
+ 
+    case nir_intrinsic_smp_pco:
++   case nir_intrinsic_smp_shared_lod_pco:
+       /* Destination and chans should be correct. */
+       break;
+ 
+@@ -2182,8 +2195,6 @@ static pco_instr *lower_smp(trans_ctx *t
+                                             &smp_state_stride);
+    }
+ 
+-   pco_ref shared_lod = pco_ref_null();
+-
+    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;
+    assert(!is_dyn || (nir_tex_state->intrinsic != nir_intrinsic_load_preamble));
+ 
+@@ -2555,7 +2566,7 @@ trans_preamble(trans_ctx *tctx,
+    unsigned chans = is_load ? pco_ref_get_chans(dest) : pco_ref_get_chans(src);
+ 
+    /* Internal/pre-compiled shaders use preamble in a different manner. */
+-   assert(((base + chans) <= common->preamble.count) ||
++   assert(((base + chans) <= common->preamble.start + common->preamble.count) ||
+           (!common->preamble.count && tctx->shader->is_internal));
+ 
+    pco_ref reg = pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, chans);
+@@ -2959,7 +2970,11 @@ static pco_instr *trans_intr(trans_ctx *
+    case nir_intrinsic_smp_raw_pco:
+    case nir_intrinsic_smp_pco:
+    case nir_intrinsic_smp_write_pco:
+-      instr = lower_smp(tctx, intr, &dest, src[0]);
++      instr = lower_smp(tctx, intr, &dest, src[0], pco_ref_null());
++      break;
++
++   case nir_intrinsic_smp_shared_lod_pco:
++      instr = lower_smp(tctx, intr, &dest, src[0], src[3]);
+       break;
+ 
+    case nir_intrinsic_alphatst_pco:
+@@ -4042,6 +4057,12 @@ static pco_instr *trans_alu(trans_ctx *t
+ 
+    case nir_op_ibitfield_extract: {
+       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
++      if (nir_src_is_const(alu->src[2].src) &&
++          nir_alu_src_as_uint(alu->src[2]) > 0) {
++         instr = pco_ibfe(&tctx->b, dest, src[0], src[1], src[2]);
++         break;
++      }
++
+       pco_ibfe(&tctx->b, bfe, src[0], src[1], src[2]);
+       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
+       break;
+@@ -4049,6 +4070,12 @@ static pco_instr *trans_alu(trans_ctx *t
+ 
+    case nir_op_ubitfield_extract: {
+       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
++      if (nir_src_is_const(alu->src[2].src) &&
++          nir_alu_src_as_uint(alu->src[2]) > 0) {
++         instr = pco_ubfe(&tctx->b, dest, src[0], src[1], src[2]);
++         break;
++      }
++
+       pco_ubfe(&tctx->b, bfe, src[0], src[1], src[2]);
+       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
+       break;
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -3013,17 +3013,24 @@ pvr_preprocess_shader_data(pco_data *dat
+          data->fs.meta_present.color_write_enable = true;
+       }
+ 
+-      data->fs.single_sample_always_covered =
+-         state->ms && state->ms->rasterization_samples == 1 &&
+-         (state->ms->sample_mask & 1) &&
+-         !state->ms->alpha_to_coverage_enable &&
++      data->fs.no_alpha_to_mask =
++         state->ms && !state->ms->alpha_to_coverage_enable &&
+          !state->ms->alpha_to_one_enable &&
+-         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
+-         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) &&
+          !BITSET_TEST(state->dynamic,
+                       MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE);
+ 
++      data->fs.full_sample_mask =
++         state->ms && state->ms->rasterization_samples &&
++         !(~state->ms->sample_mask &
++           BITFIELD_MASK(state->ms->rasterization_samples)) &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
++         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
++
++      data->fs.single_sample_always_covered =
++         data->fs.no_alpha_to_mask && data->fs.full_sample_mask &&
++         state->ms->rasterization_samples == 1;
++
+       if (state->ms)
+          nir->info.fs.uses_sample_shading |= state->ms->sample_shading_enable;
+ 

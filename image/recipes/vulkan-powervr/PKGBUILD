@@ -14,7 +14,7 @@ pkgname=vulkan-powervr
 _commit=f09f7bb330eede58cd775bec8a6b5b8d91e43faa
 _firmware=8a58f81883f7be458daa34e418cc4079f995b279
 pkgver=27.0.0_devel.20261222.${_commit:0:8}
-pkgrel=3
+pkgrel=4
 pkgdesc="Vulkan driver and firmware for the PowerVR GE8320"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
@@ -35,6 +35,8 @@ source=("mesa-$_commit.tar.gz::https://gitlab.freedesktop.org/mesa/mesa/-/archiv
         0007-pvr-keep-freed-memory.patch
         0008-pvr-vulkan-1.3-features.patch
         0009-pvr-pipeline-cache.patch
+        0010-pvr-reuse-render-setups.patch
+        0011-pco-faster-shaders.patch
         denial.conf
         start)
 sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
@@ -49,6 +51,8 @@ sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
             'ad42c9fd9c1196abbe6dc7db6d06c5e1a8071b3681175a1b61c2b78b57f44466'
             '7287eb1544a084f725a8f98a98ebcc08b6f098a2c833eadcbc64aab475abc9a2'
             '790fc53088a628cb5b4c665ccf50b7768c09377caac961ad38ae766d1a835d24'
+            '1be47d98e35f7dcd8a8a9e1ded7819972705f6160039195e9801dec166f7b1c6'
+            'ee0e95264dc80dd517c8a59bca2201cb9d256e3cbb309ac425967db52d584400'
             '73d66d55f1666613e6b783e67ae18dfab2af73937564bb9bb2345ad0bd0e12a0'
             'bd6ac3e616c5fe9d5b47904a619d6efa0c8d7230ba61a295f23a9cdf7dfdcb8f')
 # Unpacked in prepare: a second run would patch a patched tree.
@@ -59,7 +63,7 @@ prepare() {
   local patch
   rm -rf "mesa-$_commit" host build
   bsdtar -xf "mesa-$_commit.tar.gz"
-  for patch in 000*.patch; do
+  for patch in 00*.patch; do
     patch -d "mesa-$_commit" -p1 < "$patch"
   done
   mkdir -p pkgconfig tools
