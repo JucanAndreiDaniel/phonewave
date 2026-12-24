@@ -1,0 +1,13 @@
+[Unit]
+Description=Load the factory calibration of the sensors
+After=dev-disk-by\x2dpartlabel-nvcfg.device systemd-modules-load.service
+Wants=dev-disk-by\x2dpartlabel-nvcfg.device
+Before=steinerd.service
+
+[Service]
+Type=oneshot
+PrivateMounts=yes
+ExecStart=/usr/lib/modules/%v/libexec/sensor-calibration
+
+[Install]
+WantedBy=multi-user.target

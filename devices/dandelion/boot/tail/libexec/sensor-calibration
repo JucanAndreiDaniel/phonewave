@@ -1,0 +1,25 @@
+#!/bin/sh
+# Gives the light and proximity sensors what the factory measured on this
+# phone. It is in the nvcfg partition, which is only read here.
+dir=$(grep -ls '^mtk-scp-sensors$' /sys/bus/iio/devices/*/name | head -n 1)
+[ -n "$dir" ] || exit 0
+dir=${dir%/name}
+
+mnt=/run/sensor-calibration
+mkdir -p "$mnt"
+mount -t ext4 -o ro,noload /dev/disk/by-partlabel/nvcfg "$mnt" || exit 1
+light=$(tr -cd '0-9' < "$mnt/sensor/als_cali.json" 2>/dev/null)
+prox=$(tr -c '0-9' ' ' < "$mnt/sensor/ps_cali.json" 2>/dev/null)
+umount "$mnt"
+rmdir "$mnt"
+
+# near above the first, far below the second
+set -- $prox
+if [ $# -eq 2 ] && [ "$1" -gt "$2" ]; then
+	echo "$1" > "$dir/events/in_proximity_thresh_rising_value"
+	echo "$2" > "$dir/events/in_proximity_thresh_falling_value"
+fi
+# The firmware takes 500 as 1.
+if [ -n "$light" ] && [ "$light" -gt 0 ]; then
+	awk "BEGIN { printf \"%.3f\n\", $light / 500 }" > "$dir/in_illuminance_calibscale"
+fi
