@@ -1,0 +1,248 @@
+Pass dependencies on through stages without a job.
+
+A stage has the last job, and what its next job waits for: semaphores and
+barriers. Barriers, events and signals of a submission looked at the job only.
+A chain of two dependencies was lost if nothing ran at the stage between them.
+
+The WSI presents with a submission that has semaphores only, and signals at the
+transfer stage: compositors got a picture before it was done. In Denial's
+sensors application the title bar flickered. Waiting for the GPU in each
+submission hid it, until "Don't wait in vkQueueSubmit" removed that.
+
+Get the waits of a stage in one place. Don't skip a barrier either because the
+one before it was the same: what is behind it can depend on more by now.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_arch_queue.c
++++ b/src/imagination/vulkan/pvr_arch_queue.c
+@@ -252,6 +252,51 @@ static void pvr_update_job_syncs(struct
+    queue->last_job_signal_sync[submitted_job_type] = new_signal_sync;
+ }
+ 
++/* Two for each stage. */
++#define PVR_MAX_STAGE_WAITS (PVR_JOB_TYPE_MAX * 2U)
++
++/**
++ * \brief Collects what has to be done before the given stages are.
++ *
++ * That is the last job of each stage, and also what its next job has to wait
++ * for: semaphores and barriers are dependencies of a stage without a job too,
++ * for everything behind them.
++ *
++ * \param[in]  queue      Queue.
++ * \param[in]  stage_mask Stages, as bits of enum pvr_job_type.
++ * \param[out] waits      Array of at least PVR_MAX_STAGE_WAITS.
++ *
++ * \return The number of waits.
++ */
++static uint32_t pvr_queue_get_stage_waits(const struct pvr_queue *queue,
++                                          uint32_t stage_mask,
++                                          struct vk_sync_wait *waits)
++{
++   uint32_t wait_count = 0;
++
++   u_foreach_bit (stage, stage_mask) {
++      struct vk_sync *const syncs[] = {
++         queue->last_job_signal_sync[stage],
++         queue->next_job_wait_sync[stage],
++      };
++
++      for (uint32_t i = 0; i < ARRAY_SIZE(syncs); i++) {
++         if (!syncs[i])
++            continue;
++
++         waits[wait_count++] = (struct vk_sync_wait){
++            .sync = syncs[i],
++            .stage_mask = ~(VkPipelineStageFlags2)0,
++            .wait_value = 0,
++         };
++      }
++   }
++
++   assert(wait_count <= PVR_MAX_STAGE_WAITS);
++
++   return wait_count;
++}
++
+ /**
+  * \brief Makes a sync that signals when all of the others did.
+  *
+@@ -613,8 +658,9 @@ pvr_process_event_cmd_barrier(struct pvr
+ {
+    const uint32_t src_mask = sub_cmd->wait_for_stage_mask;
+    const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
+-   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX + 1];
+-   uint32_t src_wait_count = 0;
++   struct vk_sync_wait wait_syncs[PVR_MAX_STAGE_WAITS + 1];
++   struct vk_sync *new_syncs[PVR_JOB_TYPE_MAX] = { 0 };
++   uint32_t src_wait_count;
+    VkResult result;
+ 
+    assert(!(src_mask &
+@@ -622,17 +668,9 @@ pvr_process_event_cmd_barrier(struct pvr
+    assert(!(dst_mask &
+             ~(PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT)));
+ 
+-   u_foreach_bit (stage, src_mask) {
+-      if (queue->last_job_signal_sync[stage]) {
+-         wait_syncs[src_wait_count++] = (struct vk_sync_wait){
+-            .sync = queue->last_job_signal_sync[stage],
+-            .stage_mask = ~(VkPipelineStageFlags2)0,
+-            .wait_value = 0,
+-         };
+-      }
+-   }
++   src_wait_count = pvr_queue_get_stage_waits(queue, src_mask, wait_syncs);
+ 
+-   /* No previous src jobs that need finishing so no need for a barrier. */
++   /* Nothing before that needs finishing so no need for a barrier. */
+    if (src_wait_count == 0)
+       return VK_SUCCESS;
+ 
+@@ -647,7 +685,9 @@ pvr_process_event_cmd_barrier(struct pvr
+                               0UL,
+                               &signal_sync);
+       if (result != VK_SUCCESS)
+-         return result;
++         goto err_destroy_syncs;
++
++      new_syncs[stage] = signal_sync;
+ 
+       signal = (struct vk_sync_signal){
+          .sync = signal_sync,
+@@ -667,18 +707,29 @@ pvr_process_event_cmd_barrier(struct pvr
+                                                 wait_syncs,
+                                                 wait_count,
+                                                 &signal);
+-      if (result != VK_SUCCESS) {
+-         vk_sync_destroy(&device->vk, signal_sync);
+-         return result;
+-      }
++      if (result != VK_SUCCESS)
++         goto err_destroy_syncs;
++   }
+ 
++   /* The sources can be among these: replace them when nothing needs the old
++    * ones any more.
++    */
++   u_foreach_bit (stage, dst_mask) {
+       if (queue->next_job_wait_sync[stage])
+          vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
+ 
+-      queue->next_job_wait_sync[stage] = signal_sync;
++      queue->next_job_wait_sync[stage] = new_syncs[stage];
+    }
+ 
+    return VK_SUCCESS;
++
++err_destroy_syncs:
++   for (uint32_t i = 0; i < ARRAY_SIZE(new_syncs); i++) {
++      if (new_syncs[i])
++         vk_sync_destroy(&device->vk, new_syncs[i]);
++   }
++
++   return result;
+ }
+ 
+ static VkResult
+@@ -687,28 +738,17 @@ pvr_process_event_cmd_set_or_reset(struc
+                                    struct pvr_sub_cmd_event_set_reset *sub_cmd,
+                                    const enum pvr_event_state new_event_state)
+ {
+-   /* Not PVR_JOB_TYPE_MAX since that also includes
+-    * PVR_JOB_TYPE_QUERY so no stage in the src mask.
+-    */
+-   struct vk_sync_wait waits[PVR_NUM_SYNC_PIPELINE_STAGES];
++   struct vk_sync_wait waits[PVR_MAX_STAGE_WAITS];
+    struct vk_sync_signal signal;
+    struct vk_sync *signal_sync;
+ 
+-   uint32_t wait_count = 0;
++   uint32_t wait_count;
+    VkResult result;
+ 
+    assert(!(sub_cmd->wait_for_stage_mask & ~PVR_PIPELINE_STAGE_ALL_BITS));
+ 
+-   u_foreach_bit (stage, sub_cmd->wait_for_stage_mask) {
+-      if (!queue->last_job_signal_sync[stage])
+-         continue;
+-
+-      waits[wait_count++] = (struct vk_sync_wait){
+-         .sync = queue->last_job_signal_sync[stage],
+-         .stage_mask = ~(VkPipelineStageFlags2)0,
+-         .wait_value = 0,
+-      };
+-   }
++   wait_count =
++      pvr_queue_get_stage_waits(queue, sub_cmd->wait_for_stage_mask, waits);
+ 
+    result = vk_sync_create(&device->vk,
+                            &device->pdevice->ws->syncobj_type,
+@@ -1091,32 +1131,19 @@ static VkResult pvr_process_queue_signal
+                                           struct vk_sync_signal *signals,
+                                           uint32_t signal_count)
+ {
+-   struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX];
++   struct vk_sync_wait signal_waits[PVR_MAX_STAGE_WAITS];
+    struct pvr_device *device = queue->device;
+    VkResult result;
+ 
+    for (uint32_t signal_idx = 0; signal_idx < signal_count; signal_idx++) {
+       struct vk_sync_signal *signal = &signals[signal_idx];
+-      const enum pvr_pipeline_stage_bits signal_stage_src =
+-         pvr_stage_mask_src(signal->stage_mask);
+-      uint32_t wait_count = 0;
+-
+-      for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+-         /* Exception for query jobs since that's something internal,
+-          * so the user provided syncs won't ever have it as a source stage.
+-          */
+-         if (!(signal_stage_src & BITFIELD_BIT(i)) && i != PVR_JOB_TYPE_QUERY)
+-            continue;
+-
+-         if (!queue->last_job_signal_sync[i])
+-            continue;
+-
+-         signal_waits[wait_count++] = (struct vk_sync_wait){
+-            .sync = queue->last_job_signal_sync[i],
+-            .stage_mask = ~(VkPipelineStageFlags2)0,
+-            .wait_value = 0,
+-         };
+-      }
++      /* Query jobs are internal: the user provided syncs never have them as a
++       * source stage.
++       */
++      const uint32_t src_mask = pvr_stage_mask_src(signal->stage_mask) |
++                                BITFIELD_BIT(PVR_JOB_TYPE_QUERY);
++      const uint32_t wait_count =
++         pvr_queue_get_stage_waits(queue, src_mask, signal_waits);
+ 
+       result = device->ws->ops->null_job_submit(device->ws,
+                                                 signal_waits,
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -10481,6 +10481,12 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(V
+                                                    dst_stage_mask);
+       if (result != VK_SUCCESS)
+          mesa_loge("Failed to insert pipeline barrier event.");
++
++      /* The stages behind it depend on more than before, with or without a job
++       * in between: a barrier from them has to pass that on.
++       */
++      for (uint32_t i = 0U; i != PVR_NUM_SYNC_PIPELINE_STAGES; i++)
++         state->barriers_needed[i] |= dst_stage_mask;
+    }
+ }
+ 
+@@ -10585,6 +10591,10 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkComm
+          mask |= info->pImageMemoryBarriers[j].dstStageMask;
+ 
+       stage_masks[i] = pvr_stage_mask_dst(mask);
++
++      /* As for a pipeline barrier. */
++      for (uint32_t j = 0; j != PVR_NUM_SYNC_PIPELINE_STAGES; j++)
++         cmd_buffer->state.barriers_needed[j] |= stage_masks[i];
+    }
+ 
+    cmd_buffer->state.current_sub_cmd->event = (struct pvr_sub_cmd_event){

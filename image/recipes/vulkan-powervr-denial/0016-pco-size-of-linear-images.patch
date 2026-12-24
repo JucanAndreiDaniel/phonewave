@@ -1,0 +1,119 @@
+Read the state of linear images as such.
+
+The second word of a texture state is another one for linear images: the number
+of levels is where others have the base level. Queries took it for that, and
+told half the size, with levels and layers made of the stride.
+
+wgpu limits the coordinates of each texel fetch to the size. Denial's apps copy
+what is behind their title bars that way, and the right half of it was smeared.
+
+Generated-by: LLM
+
+--- a/src/imagination/pco/usclib/tex.cl
++++ b/src/imagination/pco/usclib/tex.cl
+@@ -14,15 +14,51 @@
+ #include "util/u_math.h"
+ 
+ 
+-uint
+-usclib_tex_state_levels(uint4 tex_state)
++/* What the second word says about the shape of an image. Linear images have a
++ * layout of their own: the stride is where others have the depth and the number
++ * of levels, and that number is where others have the base level.
++ */
++struct image_shape {
++   uint levels;
++   uint base_level;
++   uint depth_minus_1;
++};
++
++static struct image_shape
++get_image_shape(uint4 tex_state)
+ {
++   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+-   struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
++   struct ROGUE_TEXSTATE_IMAGE_WORD0 word0;
++   struct image_shape shape;
+ 
+-   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
++   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &word0);
++
++   if (word0.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE) {
++      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
++
++      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(texstate_image_word1, &word1);
+ 
+-   return texstate_image_struct.num_mip_levels;
++      shape.levels = word1.num_mip_levels;
++      shape.base_level = 0;
++      shape.depth_minus_1 = 0;
++   } else {
++      struct ROGUE_TEXSTATE_IMAGE_WORD1 word1;
++
++      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &word1);
++
++      shape.levels = word1.num_mip_levels;
++      shape.base_level = word1.baselevel;
++      shape.depth_minus_1 = word1.depth;
++   }
++
++   return shape;
++}
++
++uint
++usclib_tex_state_levels(uint4 tex_state)
++{
++   return get_image_shape(tex_state).levels;
+ }
+ 
+ uint
+@@ -52,30 +88,22 @@ usclib_tex_state_address(uint4 tex_state
+ uint
+ usclib_tex_state_array_max(uint4 tex_state)
+ {
+-   uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+-   struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
+-
+-   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
+-
+-   return texstate_image_struct.depth;
++   return get_image_shape(tex_state).depth_minus_1;
+ }
+ 
+ uint3
+ usclib_tex_state_size(uint4 tex_state, uint num_comps, enum glsl_sampler_dim dim, bool is_array, bool is_image, uint lod)
+ {
+    uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+-   uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+    struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct0;
+-   struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct1;
++   struct image_shape shape = get_image_shape(tex_state);
+ 
+    ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct0);
+-   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct1);
+-
+-   lod += texstate_image_struct1.baselevel;
++   lod += shape.base_level;
+ 
+    uint3 size_comps = (uint3)(texstate_image_struct0.width + 1,
+                               texstate_image_struct0.height + 1,
+-                              texstate_image_struct1.depth + 1);
++                              shape.depth_minus_1 + 1);
+ 
+    if (is_array)
+       --num_comps;
+@@ -96,12 +124,7 @@ usclib_tex_state_size(uint4 tex_state, u
+ uint
+ usclib_tex_state_base_level(uint4 tex_state)
+ {
+-   uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+-   struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
+-
+-   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
+-
+-   return texstate_image_struct.baselevel;
++   return get_image_shape(tex_state).base_level;
+ }
+ 
+ bool

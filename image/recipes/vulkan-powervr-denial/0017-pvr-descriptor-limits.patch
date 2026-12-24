@@ -1,0 +1,26 @@
+Correct the limits of descriptors in a pipeline layout.
+
+16 storage buffers were allowed for each stage, but only 12 for all of them
+together; the limit has to be at least three times that of a stage. The same
+for uniform buffers, by a little. Descriptors are read from memory, the
+hardware has no limit of its own.
+
+wgpu divides the 12 among the stages and allows 6, too few for compute shaders
+that are fine with 16.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -709,9 +709,9 @@ static bool pvr_physical_device_get_prop
+       .maxPerStageDescriptorInputAttachments = 4,
+       .maxPerStageResources = 57,
+       .maxDescriptorSetSamplers = 3U * 16U,
+-      .maxDescriptorSetUniformBuffers = 3U * 12U,
++      .maxDescriptorSetUniformBuffers = 3U * 13U,
+       .maxDescriptorSetUniformBuffersDynamic = 8U,
+-      .maxDescriptorSetStorageBuffers = 3U * 4U,
++      .maxDescriptorSetStorageBuffers = 3U * 16U,
+       .maxDescriptorSetStorageBuffersDynamic = 4U,
+       .maxDescriptorSetSampledImages = 3U * 16U,
+       .maxDescriptorSetStorageImages = 3U * 4U,
