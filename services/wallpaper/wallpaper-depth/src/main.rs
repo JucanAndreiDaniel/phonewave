@@ -255,10 +255,24 @@ fn infer(
     Ok((outs.swap_remove(0), ready, elapsed))
 }
 
+/// RAM a phone needs for `mask`: BiRefNet alone takes about 2 GB of GPU
+/// memory, which is RAM that can't be swapped out.
+const MIN_RAM: u64 = 5 << 29;
+
+/// The RAM Linux manages, in bytes.
+fn ram() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kb << 10)
+}
+
 /// The lock mask for one wallpaper, written with its subject and depth to
 /// $XDG_CACHE_HOME/denial/wallpaper-depth, where the Denial lock screen
 /// reads it.
 fn mask(wallpaper: &str) -> Result<()> {
+    if let Some(ram) = ram() {
+        ensure!(ram >= MIN_RAM, "no mask: it takes {} MB of RAM, this device has {} MB", MIN_RAM >> 20, ram >> 20);
+    }
     let started = Instant::now();
     let models = models_dir()?;
     let cache = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {

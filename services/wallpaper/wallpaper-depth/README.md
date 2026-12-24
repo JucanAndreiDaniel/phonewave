@@ -9,6 +9,9 @@ Denial runs it in the background when the wallpaper picker closes, if
 `wallpaper-depth` is on `PATH`. Without the package the lock screen draws no
 cut; there is no setting.
 
+It needs 2.5 GB of RAM: BiRefNet alone takes 2 GB of GPU memory. With less it
+stops at once, and the lock screen draws no cut either.
+
 ## Use
 
 ```sh
