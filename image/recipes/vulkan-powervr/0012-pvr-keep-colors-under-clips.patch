@@ -1,0 +1,89 @@
+Keep the colors under draws that write none.
+
+The ISP drops what an opaque object covers. A draw with a color mask of 0 was
+one, and what was there before was lost: the clips of Flutter are such draws,
+and the brightness bar of Denial had holes in it.
+
+- Without colors to write, discard or side effects, use no shader at all.
+- An object that leaves one of several color attachments alone isn't opaque.
+
+Generated-by: LLM
+
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -134,6 +134,8 @@ typedef struct _pco_fs_data {
+       bool sample_locations;
+       bool alpha_to_coverage;
+       bool olchk_skip;
++      bool no_color; /** Whether no color attachment is written. */
++      bool keeps_color; /** Whether a color attachment is left as it is. */
+    } uses;
+ 
+    struct {
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -1667,7 +1667,10 @@ static void pvr_fragment_state_save(stru
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
+    else if (shader_data->fs.uses.discard)
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
+-   else if (shader_data->fs.uses.fbfetch)
++   else if (shader_data->fs.uses.fbfetch || shader_data->fs.uses.keeps_color)
++      /* The ISP drops what an opaque object covers: it has to write all of the
++       * color attachments to be one.
++       */
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+    else
+       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
+@@ -2540,6 +2543,10 @@ static void pvr_init_fs_blend(pco_data *
+                               const struct vk_color_blend_state *cb)
+ {
+    nir_lower_blend_options *blend_opts = &data->fs.blend_opts;
++
++   data->fs.uses.no_color = true;
++   data->fs.uses.keeps_color = false;
++
+    if (!cb)
+       return;
+ 
+@@ -2579,6 +2586,14 @@ static void pvr_init_fs_blend(pco_data *
+       }
+ 
+       blend_opts->rt[u].colormask = rt->write_mask;
++
++      if (blend_opts->rt[u].format == PIPE_FORMAT_NONE)
++         continue;
++
++      if (rt->write_mask)
++         data->fs.uses.no_color = false;
++      else
++         data->fs.uses.keeps_color = true;
+    }
+ }
+ 
+@@ -2983,6 +2998,10 @@ pvr_preprocess_shader_data(pco_data *dat
+    }
+ 
+    case MESA_SHADER_FRAGMENT: {
++      /* Before memory accesses become what NIR doesn't know. */
++      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++      data->common.uses.side_effects = nir->info.writes_memory;
++
+       if (pGraphicsCreateInfo->renderPass) {
+          VK_FROM_HANDLE(pvr_render_pass, pass, pGraphicsCreateInfo->renderPass);
+          const struct pvr_render_subpass *const subpass =
+@@ -3699,7 +3718,14 @@ have_shaders:
+ 
+    if (*fs) {
+       pvr_fragment_state_save(gfx_pipeline, *fs);
+-      fragment_state->is_passthrough = build_fs_passthrough;
++      /* Only depth and stencil change, and those need no shader. */
++      const pco_data *fs_data = &gfx_pipeline->fs_data;
++      fragment_state->is_passthrough =
++         build_fs_passthrough ||
++         (fs_data->fs.uses.no_color && !fs_data->fs.uses.discard &&
++          !fs_data->fs.uses.depth_feedback &&
++          !fs_data->fs.uses.alpha_to_coverage &&
++          !fs_data->common.uses.side_effects);
+ 
+       if (pCreateInfo->flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR ||
+           gfx_pipeline->base.pipeline_flags &

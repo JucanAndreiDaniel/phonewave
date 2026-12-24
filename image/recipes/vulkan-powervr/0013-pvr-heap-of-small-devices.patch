@@ -1,0 +1,30 @@
+Tell more than 1 GiB of memory with 2 GiB of RAM.
+
+VMA allocates blocks of 1/8 of a heap of up to 1 GiB, 128 MiB here, and more
+than one for each application with Flutter. Above that it takes the size the
+application wants: 4 MiB. Denial uses 215 MB less on a Redmi 9A.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -1176,8 +1176,17 @@ static bool pvr_device_is_conformant(con
+ 
+ static inline uint64_t pvr_compute_heap_size(struct pvr_instance *instance)
+ {
+-   uint64_t available_ram =
+-      os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent, NULL);
++   float percent = instance->drirc.misc.heap_memory_percent;
++
++   /* VMA takes a heap of up to 1 GiB for the small one of a discrete GPU, and
++    * allocates blocks of 1/8 of it. Those are 128 MiB with the minimum below:
++    * a lot for a device with 2 GiB, for each pool. The heuristic says half of
++    * the memory there, which is less than that.
++    */
++   if (percent == OS_GPU_HEAP_SIZE_HEURISTIC)
++      percent = 0.75f;
++
++   uint64_t available_ram = os_get_gpu_heap_size(percent, NULL);
+    return MAX2(available_ram, PVR_MAX_MEMORY_ALLOCATION_SIZE);
+ }
+ 
