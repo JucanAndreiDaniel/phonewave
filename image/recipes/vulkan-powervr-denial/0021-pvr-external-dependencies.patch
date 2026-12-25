@@ -1,0 +1,104 @@
+Wait for the work before and after a render pass.
+
+Subpass dependencies on VK_SUBPASS_EXTERNAL were dropped. A copy recorded after
+a render pass could run before the render: with the CPU busy, 9 of 1367 test
+pictures came out empty. Issue them as barriers around the render pass. After:
+none of 1671.
+
+Generated-by: LLM
+
+--- a/src/imagination/vulkan/pvr_pass.h
++++ b/src/imagination/vulkan/pvr_pass.h
+@@ -127,6 +127,10 @@
+     */
+    bool multiview_enabled;
+ 
++   /* Dependencies on commands before and after the render pass. */
++   VkMemoryBarrier2 barrier_before;
++   VkMemoryBarrier2 barrier_after;
++
+    /* Of all that the pass was created with. */
+    uint8_t hash[BLAKE3_KEY_LEN];
+ };
+--- a/src/imagination/vulkan/pvr_arch_pass.c
++++ b/src/imagination/vulkan/pvr_arch_pass.c
+@@ -1107,6 +1107,30 @@
+       subpass->index = i;
+    }
+ 
++   pass->barrier_before = (VkMemoryBarrier2){
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++   };
++   pass->barrier_after = pass->barrier_before;
++
++   for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
++      const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
++      const VkMemoryBarrier2 *full =
++         vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
++      VkMemoryBarrier2 *barrier;
++
++      if (dep->srcSubpass == VK_SUBPASS_EXTERNAL)
++         barrier = &pass->barrier_before;
++      else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
++         barrier = &pass->barrier_after;
++      else
++         continue;
++
++      barrier->srcStageMask |= full ? full->srcStageMask : dep->srcStageMask;
++      barrier->srcAccessMask |= full ? full->srcAccessMask : dep->srcAccessMask;
++      barrier->dstStageMask |= full ? full->dstStageMask : dep->dstStageMask;
++      barrier->dstAccessMask |= full ? full->dstAccessMask : dep->dstAccessMask;
++   }
++
+    /* Compute dependencies and populate dep_list and flush_on_dep. */
+    for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
+       const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -4163,6 +4163,20 @@
+    return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+ }
+ 
++/* Must be outside of the render pass, where the dependencies point to. */
++static void pvr_cmd_render_pass_barrier(VkCommandBuffer commandBuffer,
++                                        const VkMemoryBarrier2 *barrier)
++{
++   const VkDependencyInfo info = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = barrier,
++   };
++
++   if (barrier->srcStageMask && barrier->dstStageMask)
++      PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &info);
++}
++
+ void PVR_PER_ARCH(CmdBeginRenderPass2)(
+    VkCommandBuffer commandBuffer,
+    const VkRenderPassBeginInfo *pRenderPassBeginInfo,
+@@ -4182,6 +4196,8 @@
+    assert(!state->render_pass_info.pass);
+    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+ 
++   pvr_cmd_render_pass_barrier(commandBuffer, &pass->barrier_before);
++
+    /* FIXME: Create a separate function for everything using pass->subpasses,
+     * look at cmd_buffer_begin_subpass() for example. */
+    state->render_pass_info.pass = pass;
+@@ -9682,6 +9698,7 @@
+ {
+    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
++   const struct pvr_render_pass *const pass = state->render_pass_info.pass;
+    struct pvr_image_view **attachments;
+    VkClearValue *clear_values;
+    VkResult result;
+@@ -9708,6 +9725,8 @@
+ 
+    state->render_pass_info.attachments = attachments;
+    state->render_pass_info.clear_values = clear_values;
++
++   pvr_cmd_render_pass_barrier(commandBuffer, &pass->barrier_after);
+ }
+ 
+ static VkResult

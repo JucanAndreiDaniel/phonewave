@@ -17,7 +17,7 @@ pkgname=vulkan-powervr-denial
 _commit=f09f7bb330eede58cd775bec8a6b5b8d91e43faa
 _firmware=8a58f81883f7be458daa34e418cc4079f995b279
 pkgver=27.0.0_devel.20261222.${_commit:0:8}
-pkgrel=6
+pkgrel=7
 pkgdesc="Vulkan driver and firmware for the PowerVR GE8320"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
@@ -50,6 +50,7 @@ source=("mesa-$_commit.tar.gz::https://gitlab.freedesktop.org/mesa/mesa/-/archiv
         0018-pvr-review.patch
         0019-pco-review.patch
         0020-pco-shared-constants.patch
+        0021-pvr-external-dependencies.patch
         denial.conf
         start)
 sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
@@ -75,6 +76,7 @@ sha256sums=('94506a63d7aa8b7d14b290e04f501cb471b3911a6d714d2b28ad6c8b67a8f150'
             '0cebb8180546e290d35ce767bb80aaef7c9660f543166a8fdad1a937b8a22dca'
             '617e863e15e2aff80f3992cd75b843012fb571b4bd1b7bc406f93562d969b28e'
             '84123dff86bd37ad6af215bf15f80da46865b42a5c9b4720421bc14941f15bff'
+            'a00f83a880259c8a78ca8bfbcb750560cd1cc534fd1fb460a7ade101cc861839'
             '73d66d55f1666613e6b783e67ae18dfab2af73937564bb9bb2345ad0bd0e12a0'
             'bd6ac3e616c5fe9d5b47904a619d6efa0c8d7230ba61a295f23a9cdf7dfdcb8f')
 # Unpacked in prepare: a second run would patch a patched tree.
