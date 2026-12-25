@@ -6,7 +6,7 @@ vulkan-powervr-denial
 mtk-ccci-fsd
 # The engine of the GNSS receiver.
 connsys-gnss
-# Newer than the published ones, which do not know this phone yet
+# In place of the published ones, which do not know this phone yet
 # (libexec/newer-packages): two SIM slots, the cameras, the sound card.
 dmail
 braun

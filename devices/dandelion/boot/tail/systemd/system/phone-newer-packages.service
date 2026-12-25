@@ -1,5 +1,5 @@
 [Unit]
-Description=Install the newer packages the boot image carries
+Description=Install the packages of the boot image that know this phone
 ConditionDirectoryNotEmpty=/usr/lib/modules/%v/packages
 After=pacman-keyring.service phonewave-flashed-packages.service phonewave-tail-packages.service
 Before=dmail.service braun.service denial.service

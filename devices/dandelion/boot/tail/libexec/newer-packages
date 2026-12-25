@@ -1,7 +1,9 @@
 #!/bin/sh
-# Installs the packages of this boot image that are newer than the phone's.
-# phonewave-system installs only those the phone lacks; until the published
-# dmail, braun and sound profiles know this phone, the image brings them.
+# Installs the packages of this boot image that the phone has in another
+# version. phonewave-system installs only those the phone lacks; until the
+# published dmail, braun and sound profiles know this phone, the image brings
+# them. A published one can have the later version and still not know the
+# phone: a system update took the cameras and the sound card away.
 tail=/usr/lib/modules/$(uname -r)
 set --
 for package in "$tail"/packages/*.pkg.tar.zst; do
@@ -10,7 +12,7 @@ for package in "$tail"/packages/*.pkg.tar.zst; do
 	full=${package##*/} full=${full%-*.pkg.tar.zst}
 	name=${full%-*} name=${name%-*} version=${full#"$name-"}
 	have=$(pacman -Q "$name" 2>/dev/null) || continue
-	[ "$(vercmp "$version" "${have#* }")" -gt 0 ] || continue
+	[ "$(vercmp "$version" "${have#* }")" -ne 0 ] || continue
 	echo "$have -> $version"
 	set -- "$@" "$package"
 done

@@ -17,7 +17,8 @@ charging, sleep, the GPU and the modem (calls ring, LTE data; no call audio yet)
 - `mtk-ccci-fsd`: gives the modem its calibration, from partitions that are
   mounted read-only.
 - `dmail`, `braun` and `alsa-ucm-phonewave`: newer than the published ones,
-  which do not know this phone. `libexec/newer-packages` installs them. Once
+  which do not know this phone. `libexec/newer-packages` installs them,
+  also over a later published version. Once
   the published ones do, these three, the script and its unit can go.
 - `stock-firmware.conf`: the firmware of the touchscreen and the radios stays
   on the phone, in the vendor partition of MIUI's last release.
